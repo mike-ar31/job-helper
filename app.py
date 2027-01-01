@@ -74,58 +74,143 @@ def extract_file_text(uploaded_file) -> str:
 
 
 def clean_pdf_text(text: str) -> str:
-    """Keep characters safe for built-in PDF Helvetica font."""
+    """Normalize punctuation for FPDF core Latin-1 fonts."""
     replacements = {
         "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
         "\u2013": "-", "\u2014": "-", "\u2022": "-", "\u2026": "...",
-        "\u00a0": " ",
+        "\u00a0": " ", "\u00b7": "|",
     }
     for k, v in replacements.items():
         text = text.replace(k, v)
     return text.encode("latin-1", "replace").decode("latin-1")
 
 
-def build_application_pdf(job_title: str, company: str, content_sections: dict) -> bytes:
-    """Creates a clean multi-section PDF packet (Cover Letter + Tailored Resume + Notes)."""
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.set_margins(15, 15, 15)
+def sanitize_filename_part(text: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", (text or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:80] or "Role"
 
-    for section_title, body in content_sections.items():
-        if not body or not body.strip():
+
+def _render_cover_letter_page(pdf: FPDF, body: str) -> None:
+    pdf.add_page()
+    pdf.set_margins(18, 16, 18)
+    pdf.set_auto_page_break(auto=True, margin=16)
+    w = pdf.epw
+
+    pdf.set_font("Helvetica", size=10.2)
+    for line in body.splitlines():
+        s = clean_pdf_text(line.strip())
+        pdf.set_x(pdf.l_margin)
+        if not s:
+            pdf.ln(3.5)
             continue
-        pdf.add_page()
-        w = pdf.epw  # Full printable width between left and right margins
+        # Strip any accidental markdown headers/bold markers
+        s = re.sub(r"^#+\s*", "", s).replace("**", "")
+        pdf.multi_cell(w, 5.2, s)
+
+
+def _render_resume_page(pdf: FPDF, resume_text: str) -> None:
+    """Renders a clean, single-page executive resume matching Michael Armes Resume.pdf."""
+    pdf.add_page()
+    pdf.set_margins(13, 11, 13)
+    pdf.set_auto_page_break(auto=False)
+    w = pdf.epw
+
+    lines = [ln.strip() for ln in resume_text.splitlines()]
+    non_empty = [ln for ln in lines if ln]
+
+    # Header block (Name + Contact)
+    name_line = clean_pdf_text(re.sub(r"^#+\s*", "", non_empty[0]).replace("**", "")) if non_empty else "Michael Armes, MBA"
+    contact_line = ""
+    start_idx = 1
+    if len(non_empty) > 1 and ("@" in non_empty[1] or "linkedin" in non_empty[1].lower() or "|" in non_empty[1]):
+        contact_line = clean_pdf_text(non_empty[1].replace("**", ""))
+        start_idx = 2
+
+    pdf.set_xy(pdf.l_margin, 11)
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.set_text_color(20, 35, 60)
+    pdf.cell(w, 6.5, name_line, ln=1, align="C")
+
+    if contact_line:
+        pdf.set_font("Helvetica", size=8.5)
+        pdf.set_text_color(70, 80, 95)
+        pdf.cell(w, 4.5, contact_line, ln=1, align="C")
+
+    pdf.set_text_color(20, 20, 20)
+    pdf.ln(1.5)
+
+    section_headers = {
+        "EXPERIENCE", "PROFESSIONAL EXPERIENCE", "EDUCATION",
+        "LEADERSHIP EXPERIENCE", "OTHER INFORMATION", "SKILLS", "CERTIFICATIONS",
+    }
+
+    for raw in non_empty[start_idx:]:
+        if pdf.get_y() > 266:
+            break
+        txt = clean_pdf_text(re.sub(r"^#+\s*", "", raw).replace("**", ""))
+        upper = txt.upper().rstrip(":")
 
         pdf.set_x(pdf.l_margin)
-        pdf.set_font("Helvetica", "B", 14)
-        pdf.multi_cell(w, 8, clean_pdf_text(section_title))
+        if upper in section_headers:
+            pdf.ln(2.2)
+            pdf.set_font("Helvetica", "B", 9.5)
+            pdf.set_text_color(20, 35, 60)
+            pdf.cell(w, 4.5, upper, ln=1)
+            y = pdf.get_y()
+            pdf.set_draw_color(20, 35, 60)
+            pdf.line(pdf.l_margin, y, pdf.l_margin + w, y)
+            pdf.ln(1.2)
+            pdf.set_text_color(20, 20, 20)
+        elif "|" in txt and ("202" in txt or "201" in txt or "Present" in txt):
+            # Role / company subheader line
+            pdf.set_font("Helvetica", "B", 8.8)
+            pdf.multi_cell(w, 3.8, txt)
+        elif txt.startswith(("- ", "* ")):
+            bullet = "- " + txt[2:].strip()
+            pdf.set_font("Helvetica", size=8.1)
+            pdf.multi_cell(w, 3.55, bullet)
+        else:
+            pdf.set_font("Helvetica", size=8.2)
+            pdf.multi_cell(w, 3.65, txt)
 
+
+def _render_notes_page(pdf: FPDF, job_title: str, company: str, notes: str) -> None:
+    pdf.add_page()
+    pdf.set_margins(18, 16, 18)
+    pdf.set_auto_page_break(auto=True, margin=16)
+    w = pdf.epw
+
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.multi_cell(w, 7, clean_pdf_text(f"Internal Application Notes - {company} ({job_title})"))
+    pdf.ln(2)
+    pdf.set_font("Helvetica", size=9.5)
+    for line in notes.splitlines():
+        s = clean_pdf_text(line.strip())
         pdf.set_x(pdf.l_margin)
-        pdf.set_font("Helvetica", "I", 10)
-        pdf.set_text_color(90, 90, 90)
-        pdf.multi_cell(w, 6, clean_pdf_text(f"Tailored for: {job_title} at {company}"))
-        pdf.set_text_color(0, 0, 0)
-        pdf.ln(3)
-        pdf.line(pdf.l_margin, pdf.get_y(), pdf.l_margin + w, pdf.get_y())
-        pdf.ln(5)
+        if not s:
+            pdf.ln(2.5)
+            continue
+        pdf.multi_cell(w, 4.8, re.sub(r"^#+\s*", "", s).replace("**", ""))
 
-        pdf.set_font("Helvetica", size=10)
-        for line in body.splitlines():
-            line_clean = clean_pdf_text(line.strip())
-            pdf.set_x(pdf.l_margin)
-            if not line_clean:
-                pdf.ln(3)
-                continue
-            if line_clean.startswith("### ") or line_clean.startswith("## ") or line_clean.startswith("# "):
-                pdf.ln(2)
-                pdf.set_font("Helvetica", "B", 11)
-                pdf.multi_cell(w, 6, re.sub(r"^#+\s*", "", line_clean))
-                pdf.set_font("Helvetica", size=10)
-            else:
-                pdf.multi_cell(w, 5.2, line_clean.replace("**", ""))
 
+def build_application_pdf(
+    job_title: str,
+    company: str,
+    cover_letter: str,
+    resume_text: str,
+    notes_text: str = "",
+    include_notes: bool = False,
+) -> bytes:
+    pdf = FPDF(format="letter")
+    if cover_letter.strip():
+        _render_cover_letter_page(pdf, cover_letter)
+    if resume_text.strip():
+        _render_resume_page(pdf, resume_text)
+    if include_notes and notes_text.strip():
+        _render_notes_page(pdf, job_title, company, notes_text)
     return bytes(pdf.output())
+
 
 def get_candidate_context() -> str:
     qa_lines = []
@@ -136,26 +221,31 @@ def get_candidate_context() -> str:
     qa_block = "\n\n".join(qa_lines) if qa_lines else "None provided yet."
 
     return f"""
-=== CANDIDATE BASE RESUME ===
+=== BASE RESUME ===
 {st.session_state.resume_text or 'Not uploaded.'}
 
-=== CANDIDATE BASE COVER LETTER ===
+=== BASE COVER LETTER ===
 {st.session_state.cover_text or 'Not uploaded.'}
 
-=== CANDIDATE LINKEDIN PROFILE ===
+=== LINKEDIN PROFILE ===
 {st.session_state.linkedin_text or 'Not uploaded.'}
 
-=== CANDIDATE DEEP-DIVE Q&A BANK ===
+=== DEEP-DIVE Q&A BANK ===
 {qa_block}
 """.strip()
 
 
-def generate_tailored_application(job_title: str, company: str, job_desc: str, job_url: str = "") -> tuple[bytes, str]:
+def generate_tailored_application(
+    job_title: str,
+    company: str,
+    job_desc: str,
+    job_url: str = "",
+    include_notes: bool = False,
+) -> tuple[bytes, str, str]:
     context = get_candidate_context()
     prompt = f"""
-    You are an elite Canadian career coach and resume writer.
-    Using ONLY the truthful facts in the candidate context below (do NOT invent degrees, companies, titles, or fake metrics),
-    create a complete, tailored application packet for this role.
+    You are an executive Canadian career writer.
+    Create a tailored cover letter and 1-page resume for Michael Armes for this role.
 
     TARGET ROLE: {job_title}
     COMPANY: {company}
@@ -163,32 +253,42 @@ def generate_tailored_application(job_title: str, company: str, job_desc: str, j
     JOB DESCRIPTION:
     {job_desc[:5000]}
 
-    CANDIDATE CONTEXT:
-    {context[:14000]}
+    SOURCE MATERIAL (ONLY TRUE FACTS ALLOWED):
+    {context[:15000]}
 
-    Return ONLY valid JSON with these exact keys:
+    STRICT RULES:
+    1. NEVER invent certifications, awards, client counts, dollar metrics, or employers not explicitly present in the source material above.
+    2. Use LinkedIn + Resume + Deep-Dive Q&A to decide which experiences and bullets are MOST relevant to {job_title} and order/emphasize them accordingly.
+    3. Do NOT include any "Tailored Cover Letter", "Tailored Resume", or "Tailored for:" banners or labels.
+    4. Keep the cover letter to ~1 page (concise letter format matching the candidate's base cover letter style).
+    5. Keep the resume tightly structured to fit 1 page with sections: Header (Name + contact line), EXPERIENCE, EDUCATION, LEADERSHIP EXPERIENCE, OTHER INFORMATION.
+
+    Return ONLY valid JSON:
     {{
-      "cover_letter": "A sharp, human, tailored cover letter (300-400 words) with clear paragraphs, referencing the role and company naturally.",
-      "tailored_resume": "A clean, ATS-friendly tailored resume in plain text/markdown headings (## Summary, ## Core Skills, ## Experience, ## Education). Rewrite bullets to mirror the job's priorities using ONLY real candidate experience and Q&A achievements.",
-      "application_notes": "Short checklist: 1) Key requirements to emphasize, 2) Any gaps to address honestly in interviews, 3) Suggested portfolio/materials or follow-up message to the hiring manager."
+      "cover_letter": "Full letter text starting with date/addressee or salutation and ending with sign-off.",
+      "resume": "Full 1-page resume text starting with 'Michael Armes, MBA' and contact info.",
+      "notes": "Brief internal interview prep & any gaps vs. job description."
     }}
     """
     resp = client.models.generate_content(model=MODEL, contents=prompt)
     cleaned = (resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
     data = json.loads(cleaned)
 
-    sections = {
-        "Tailored Cover Letter": data.get("cover_letter", ""),
-        "Tailored Resume": data.get("tailored_resume", ""),
-        "Application Notes & Strategy": data.get("application_notes", ""),
-    }
-    pdf_bytes = build_application_pdf(job_title, company, sections)
-    preview = (
-        f"### Tailored Cover Letter\n{sections['Tailored Cover Letter']}\n\n"
-        f"### Tailored Resume\n{sections['Tailored Resume']}\n\n"
-        f"### Application Notes & Strategy\n{sections['Application Notes & Strategy']}"
+    cover = data.get("cover_letter", "").strip()
+    resume = data.get("resume", "").strip()
+    notes = data.get("notes", "").strip()
+
+    pdf_bytes = build_application_pdf(
+        job_title=job_title,
+        company=company,
+        cover_letter=cover,
+        resume_text=resume,
+        notes_text=notes,
+        include_notes=include_notes,
     )
-    return pdf_bytes, preview
+    filename = f"Michael Armes_{sanitize_filename_part(job_title)}.pdf"
+    preview = f"{cover}\n\n---\n\n{resume}" + (f"\n\n---\n\n**Notes:**\n{notes}" if notes else "")
+    return pdf_bytes, filename, preview
 
 
 def fetch_text_from_url(url: str) -> str:
@@ -215,49 +315,24 @@ with st.sidebar:
     )
 
     location_options = [
-        "Canada",
-        "Toronto, ON",
-        "Markham, ON",
-        "Vancouver, BC",
-        "Montreal, QC",
-        "Calgary, AB",
-        "Ottawa, ON",
-        "Edmonton, AB",
-        "Waterloo, ON",
-        "Custom...",
+        "Canada", "Toronto, ON", "Markham, ON", "Vancouver, BC",
+        "Montreal, QC", "Calgary, AB", "Ottawa, ON", "Edmonton, AB",
+        "Waterloo, ON", "Custom...",
     ]
     loc_choice = st.selectbox("Location in Canada", options=location_options, index=0)
-    if loc_choice == "Custom...":
-        location_input = st.text_input("Enter City / Province", value="Toronto, ON")
-    else:
-        location_input = loc_choice
+    location_input = st.text_input("Enter City / Province", value="Toronto, ON") if loc_choice == "Custom..." else loc_choice
 
-    remote_mode = st.selectbox(
-        "Workplace Type",
-        options=["Any", "Remote only", "On-site / Hybrid only"],
-        index=0,
-    )
-
-    salary_range = st.text_input(
-        "Target Salary (soft preference)",
-        placeholder="e.g., 120000-150000",
-    )
+    remote_mode = st.selectbox("Workplace Type", options=["Any", "Remote only", "On-site / Hybrid only"], index=0)
+    salary_range = st.text_input("Target Salary (soft preference)", placeholder="e.g., 130000-150000")
 
     col_lim, col_date = st.columns(2)
     with col_lim:
         max_results = st.selectbox("Jobs to show", options=[5, 10, 15, 20, 25, 50], index=1)
     with col_date:
-        date_filter = st.selectbox(
-            "Posted Date",
-            options=["Anytime", "Last 24 hours", "Last week", "Last month"],
-            index=2,
-        )
+        date_filter = st.selectbox("Posted Date", options=["Anytime", "Last 24 hours", "Last week", "Last month"], index=2)
 
-    extra_notes = st.text_area(
-        "Extra Preferences",
-        placeholder="Startups, fintech, specific tools, bilingual...",
-        height=70,
-    )
+    extra_notes = st.text_area("Extra Preferences", placeholder="Startups, fintech, specific tools...", height=70)
+    include_notes_pdf = st.checkbox("Include internal Notes page in PDF", value=False)
 
     HOURS_MAP = {"Last 24 hours": 24, "Last week": 168, "Last month": 720, "Anytime": None}
     hours_old = HOURS_MAP[date_filter]
@@ -302,7 +377,7 @@ with tab_scout:
             clean_industry = (industry or "").strip()
             label = clean_industry if clean_industry else "all industries"
 
-            with st.spinner(f"Scouting up to {max_results} jobs in {location_input} ({remote_mode}, {date_filter})..."):
+            with st.spinner(f"Scouting up to {max_results} jobs across {label} in {location_input} ({date_filter})..."):
                 search_q = clean_title
                 employers = []
 
@@ -368,11 +443,7 @@ with tab_scout:
                         sal = "Not listed"
 
                     raw_date = str(row.get("date_posted", "")).strip()
-                    posted_str = (
-                        raw_date[:10]
-                        if raw_date and raw_date.lower() not in ("nan", "none", "nat")
-                        else "Date not listed"
-                    )
+                    posted_str = raw_date[:10] if raw_date and raw_date.lower() not in ("nan", "none", "nat") else "Date not listed"
 
                     compact_jobs.append({
                         "id": str(idx),
@@ -394,15 +465,17 @@ with tab_scout:
                     if clean_industry
                     else "- Industry: ANY (do NOT restrict by industry)"
                 )
+                profile_hint = (st.session_state.linkedin_text or st.session_state.resume_text or "")[:1500]
                 rank_prompt = f"""
                 You are a strict Canadian recruiter. Rank up to {max_results} best matching jobs for:
                 - Target Role: {clean_title}
                 {industry_rule}
                 - Desired Salary: {salary_range or 'Any'} (DO NOT drop jobs just because salary is "Not listed")
                 - Notes: {extra_notes}
+                - Candidate background summary: {profile_hint}
 
                 STRICT RULES:
-                - Reject completely unrelated roles (e.g., reject Customer Service/Retail/Call Center for Strategy/Operations searches).
+                - Reject completely unrelated roles.
                 - Return ONLY a valid JSON array of up to {max_results} objects with keys: "id", "match_reason" (1 short sentence).
 
                 Jobs:
@@ -427,7 +500,6 @@ with tab_scout:
 
                 st.rerun()
 
-    # Render Job Cards
     if st.session_state.jobs:
         st.subheader(f"Showing {len(st.session_state.jobs)} Matching Jobs")
         for job in st.session_state.jobs:
@@ -453,15 +525,15 @@ with tab_scout:
                     if st.button("Generate Application PDF", key=f"gen_{jid}", type="primary", use_container_width=True):
                         if not st.session_state.resume_text and not st.session_state.linkedin_text:
                             st.warning("Upload your Resume (sidebar) or LinkedIn Profile (Tab 2) first for best results.")
-                        with st.spinner(f"Building tailored PDF for {job['company']}..."):
+                        with st.spinner(f"Building PDF for {job['company']}..."):
                             try:
-                                pdf_bytes, preview = generate_tailored_application(
-                                    job["title"], job["company"], job["description"], job["url"]
+                                pdf_bytes, fname, preview = generate_tailored_application(
+                                    job["title"], job["company"], job["description"], job["url"],
+                                    include_notes=include_notes_pdf,
                                 )
-                                safe_co = re.sub(r"[^a-zA-Z0-9_-]", "_", job["company"])[:25]
                                 st.session_state.generated_pdfs[jid] = {
                                     "bytes": pdf_bytes,
-                                    "filename": f"Application_{safe_co}.pdf",
+                                    "filename": fname,
                                     "preview": preview,
                                 }
                             except Exception as e:
@@ -475,7 +547,6 @@ with tab_scout:
                             st.session_state.applied_ids.add(jid)
                         st.rerun()
 
-                # Show Download Button if PDF was generated for this job
                 if jid in st.session_state.generated_pdfs:
                     pdf_info = st.session_state.generated_pdfs[jid]
                     st.download_button(
@@ -485,10 +556,9 @@ with tab_scout:
                         mime="application/pdf",
                         key=f"dl_{jid}",
                     )
-                    with st.expander("Preview generated Cover Letter, Resume & Notes"):
+                    with st.expander("Preview generated Cover Letter & Resume"):
                         st.markdown(pdf_info["preview"])
 
-    # Direct Industry & Canadian Board Links
     q_display = st.session_state.last_query or target_title.strip() or "Strategy Operations"
     q_enc = urllib.parse.quote(q_display)
     loc_enc = urllib.parse.quote(location_input)
@@ -512,7 +582,6 @@ with tab_scout:
             f"* [Wellfound (Startups & Remote)](https://wellfound.com/jobs?q={q_enc})"
         )
 
-
 # =========================================================
 # TAB 2: PROFILE, LINKEDIN & DEEP-DIVE Q&A
 # =========================================================
@@ -535,11 +604,6 @@ with tab_profile:
 
     st.divider()
     st.subheader("Deep-Dive Personal Q&A Bank (12 Questions)")
-    st.caption(
-        "Answer as many of these as you like. Every time you click **Generate Application PDF** or use the "
-        "**Application Question Answerer**, these answers are combined with your resume and LinkedIn profile."
-    )
-
     for qid, qtext in DEEP_QUESTIONS:
         st.session_state.profile_answers[qid] = st.text_area(
             label=qtext,
@@ -548,22 +612,17 @@ with tab_profile:
             height=80,
         )
 
-    st.info("Your answers are saved automatically for this session and injected into every generated application.")
-
-
 # =========================================================
 # TAB 3: CUSTOM JOB LINK OR RAW TEXT
 # =========================================================
 with tab_custom:
     st.subheader("Generate an Application from Any Job Link or Raw Text")
-    st.caption("Found a job on your own? Paste its link or copy-paste the posting below to generate the same tailored PDF packet.")
-
-    c_title = st.text_input("Job Title", key="custom_title", placeholder="e.g., Senior Strategy Manager")
-    c_company = st.text_input("Company Name", key="custom_company", placeholder="e.g., Wealthsimple")
+    c_title = st.text_input("Job Title", key="custom_title", placeholder="e.g., Senior Manager, Business Transformation")
+    c_company = st.text_input("Company Name", key="custom_company", placeholder="e.g., BMO")
     c_url = st.text_input("Job Posting URL (optional)", key="custom_url", placeholder="https://...")
     c_raw = st.text_area("Or Paste Raw Job Description Text", key="custom_raw", height=220)
 
-    if st.button("Generate Tailored Application PDF", key="custom_gen_btn", type="primary"):
+    if st.button("Generate Application PDF", key="custom_gen_btn", type="primary"):
         job_text = c_raw.strip()
         if not job_text and c_url.strip():
             with st.spinner("Reading job posting from URL..."):
@@ -578,52 +637,31 @@ with tab_custom:
         elif not st.session_state.resume_text and not st.session_state.linkedin_text:
             st.warning("Please upload your Resume (sidebar) or LinkedIn Profile (Tab 2) first.")
         else:
-            with st.spinner("Generating your tailored PDF application packet..."):
+            with st.spinner("Generating your PDF application packet..."):
                 try:
-                    pdf_bytes, preview = generate_tailored_application(
-                        c_title.strip() or "Target Role",
-                        c_company.strip() or "Target Company",
-                        job_text,
-                        c_url.strip(),
+                    role_name = c_title.strip() or "Target Role"
+                    pdf_bytes, fname, preview = generate_tailored_application(
+                        role_name, c_company.strip() or "Target Company", job_text, c_url.strip(),
+                        include_notes=include_notes_pdf,
                     )
-                    safe_co = re.sub(r"[^a-zA-Z0-9_-]", "_", c_company.strip() or "Custom")[:25]
-                    st.session_state.custom_job_pdf = (pdf_bytes, f"Application_{safe_co}.pdf")
+                    st.session_state.custom_job_pdf = (pdf_bytes, fname)
                     st.session_state.custom_job_preview = preview
                 except Exception as e:
                     st.error(f"PDF generation error: {e}")
 
     if st.session_state.custom_job_pdf:
         pdf_bytes, fname = st.session_state.custom_job_pdf
-        st.download_button(
-            label=f"⬇️ Download {fname}",
-            data=pdf_bytes,
-            file_name=fname,
-            mime="application/pdf",
-        )
-        with st.expander("Preview generated Cover Letter, Resume & Notes", expanded=True):
+        st.download_button(label=f"⬇️ Download {fname}", data=pdf_bytes, file_name=fname, mime="application/pdf")
+        with st.expander("Preview generated Cover Letter & Resume", expanded=True):
             st.markdown(st.session_state.custom_job_preview)
-
 
 # =========================================================
 # TAB 4: APPLICATION QUESTION ANSWERER
 # =========================================================
 with tab_qa:
     st.subheader("Employer Application Question Answerer")
-    st.caption(
-        "Paste any question from a job application. If there isn't enough truthful info in your "
-        "resume, LinkedIn, and Deep-Dive Q&A to write a strong answer, it will **tell you directly** "
-        "instead of making something up."
-    )
-
-    app_q = st.text_area(
-        "Employer's Application Question",
-        placeholder="e.g., Tell us about a time you led a cross-functional project with a tight deadline...",
-        height=110,
-    )
-    app_role_ctx = st.text_input(
-        "Target Role / Company (optional)",
-        placeholder="e.g., Program Manager at RBC",
-    )
+    app_q = st.text_area("Employer's Application Question", height=110)
+    app_role_ctx = st.text_input("Target Role / Company (optional)", placeholder="e.g., Senior Manager at BMO")
     word_limit = st.selectbox("Desired Length", ["Short (50-100 words)", "Medium (120-200 words)", "Detailed (200-300 words)"], index=1)
 
     if st.button("Draft Answer", key="draft_ans_btn", type="primary"):
@@ -633,18 +671,15 @@ with tab_qa:
             context = get_candidate_context()
             ans_prompt = f"""
             You are an honest, sharp career coach helping a candidate answer a job application question.
-
             TARGET ROLE / COMPANY: {app_role_ctx or 'Not specified'}
             QUESTION: {app_q}
             DESIRED LENGTH: {word_limit}
-
             CANDIDATE CONTEXT:
-            {context[:14000]}
+            {context[:15000]}
 
             STRICT HONESTY RULE:
-            Evaluate if the candidate context contains ENOUGH specific, real facts/examples to write a genuinely strong, credible answer.
-            - If YES: Write the answer in first-person voice, crisp and natural (no corporate fluff). Start with "### Draft Answer".
-            - If NO: Do NOT fabricate facts or write a generic/weak answer. Start with "### Not Enough Info Yet" and list the exact 2-3 specific facts, numbers, or examples the candidate should add to their Resume or Tab 2 Deep-Dive Q&A so you can write a killer answer.
+            - If there are enough real facts/examples in the context, write the answer in first-person voice under "### Draft Answer" (no fabricated credentials or metrics).
+            - If NOT, do NOT fabricate anything; start with "### Not Enough Info Yet" and list the exact facts/examples needed.
             """
             with st.spinner("Checking your profile & drafting..."):
                 try:
