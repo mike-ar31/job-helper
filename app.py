@@ -67,10 +67,21 @@ if find_btn:
         st.warning("Please enter a Target Job Title first.")
     else:
         with st.spinner("Scouting live remote jobs and ranking your top 5..."):
-            # Pull free job listings from Remotive API
             url = f"https://remotive.com/api/remote-jobs?search={requests.utils.quote(target_title)}&limit=15"
             resp = requests.get(url, timeout=15)
             raw_jobs = resp.json().get("jobs", []) if resp.status_code == 200 else []
+
+            st.info(f"Fetched {len(raw_jobs)} jobs. Calling {MODEL}...")
+            if not raw_jobs:
+                st.error("No jobs found for that title. Try a broader keyword (e.g., 'Developer', 'Designer', 'Sales').")
+            else:
+                # ... compact_jobs and prompt stay the same ...
+                try:
+                    ai_resp = client.models.generate_content(model=MODEL, contents=prompt)
+                    cleaned = (ai_resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
+                except Exception as e:
+                    st.error(f"Gemini error: {e}")
+                    st.stop()
 
             if not raw_jobs:
                 st.error("No jobs found for that title. Try a broader keyword (e.g., 'Developer', 'Designer', 'Sales').")
