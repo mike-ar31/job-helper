@@ -75,17 +75,6 @@ if find_btn:
             if not raw_jobs:
                 st.error("No jobs found for that title. Try a broader keyword (e.g., 'Developer', 'Designer', 'Sales').")
             else:
-                # ... compact_jobs and prompt stay the same ...
-                try:
-                    ai_resp = client.models.generate_content(model=MODEL, contents=prompt)
-                    cleaned = (ai_resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
-                except Exception as e:
-                    st.error(f"Gemini error: {e}")
-                    st.stop()
-
-            if not raw_jobs:
-                st.error("No jobs found for that title. Try a broader keyword (e.g., 'Developer', 'Designer', 'Sales').")
-            else:
                 compact_jobs = [
                     {
                         "id": j["id"],
@@ -94,7 +83,7 @@ if find_btn:
                         "posted": j["publication_date"][:10],
                         "salary": j.get("salary", "Not listed"),
                         "url": j["url"],
-                        "description": j["description"][:1500]
+                        "description": j["description"][:1500],
                     }
                     for j in raw_jobs
                 ]
@@ -111,18 +100,21 @@ if find_btn:
                 Jobs list:
                 {json.dumps(compact_jobs)}
                 """
-                ai_resp = client.models.generate_content(model=MODEL, contents=prompt)
-                cleaned = ai_resp.text.strip().removeprefix("```json").removesuffix("```").strip()
+                try:
+                    ai_resp = client.models.generate_content(model=MODEL, contents=prompt)
+                    cleaned = (ai_resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
+                except Exception as e:
+                    st.error(f"Gemini error: {e}")
+                    st.stop()
+
                 try:
                     ranked = json.loads(cleaned)
-                    # Attach description back for tailoring
                     desc_map = {j["id"]: j["description"] for j in compact_jobs}
                     for r in ranked:
                         r["description"] = desc_map.get(r.get("id"), "")
                     st.session_state.jobs = ranked
                 except Exception:
                     st.session_state.jobs = compact_jobs[:5]
-
 # Display Jobs
 for job in st.session_state.jobs:
     job_id = str(job.get("id", job["url"]))
