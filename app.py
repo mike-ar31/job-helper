@@ -11,11 +11,10 @@ from bs4 import BeautifulSoup
 import streamlit as st
 from pypdf import PdfReader
 from docx import Document
-from docx.shared import Pt, Inches, RGBColor
+from docx.shared import Pt, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from fpdf import FPDF
 from google import genai
 from jobspy import scrape_jobs
 
@@ -91,6 +90,58 @@ def extract_file_text(uploaded_file) -> str:
     except Exception as e:
         st.warning(f"Could not read {uploaded_file.name}: {e}")
         return ""
+
+
+def extract_combined_docx(uploaded_file) -> tuple[str, str]:
+    """Splits a single .docx containing both Resume and Cover Letter into (resume_text, cover_text)."""
+    if not uploaded_file:
+        return "", ""
+
+    doc = Document(io.BytesIO(uploaded_file.getvalue()))
+    resume_parts: list[str] = []
+    cover_parts: list[str] = []
+    in_cover = False
+
+    for p in doc.paragraphs:
+        txt = p.text.strip()
+        upper = txt.upper()
+
+        has_page_break = bool(p.paragraph_format.page_break_before) or any(
+            br.get(qn("w:type")) == "page" for br in p._p.iter(qn("w:br"))
+        )
+
+        if resume_parts and (
+            has_page_break
+            or upper in {"COVER LETTER", "APPLICATION LETTER"}
+            or upper.startswith("COVER LETTER ")
+            or upper.startswith("DEAR HIRING")
+        ):
+            in_cover = True
+
+        if txt:
+            if in_cover:
+                cover_parts.append(txt)
+            else:
+                resume_parts.append(txt)
+
+    for table in doc.tables:
+        row_lines = [
+            " | ".join(c.text.strip() for c in row.cells if c.text.strip())
+            for row in table.rows
+        ]
+        table_txt = "\n".join(line for line in row_lines if line).strip()
+        if table_txt:
+            if in_cover:
+                cover_parts.append(table_txt)
+            else:
+                resume_parts.append(table_txt)
+
+    resume_txt = "\n".join(resume_parts).strip()
+    cover_txt = "\n".join(cover_parts).strip()
+
+    if resume_txt and not cover_txt:
+        return resume_txt, ""
+    return resume_txt, cover_txt
 
 
 def sanitize_filename_part(text: str) -> str:
@@ -197,7 +248,6 @@ def build_packet_docx(resume_text: str, cover_letter: str, job_title: str) -> by
         section.left_margin = Inches(0.55)
         section.right_margin = Inches(0.55)
 
-    # Set default font to Times New Roman
     normal = doc.styles["Normal"]
     normal.font.name = "Times New Roman"
     normal.font.size = Pt(9.5)
@@ -398,16 +448,22 @@ with st.sidebar:
     find_btn = st.button("Find My Jobs", type="primary", use_container_width=True)
 
     st.divider()
-    st.header("2. Base Documents (.docx recommended)")
-    resume_file = st.file_uploader("Upload Base Resume (.docx, .pdf, .txt)", type=["docx", "pdf", "txt"])
-    if resume_file:
-        st.session_state.resume_text = extract_file_text(resume_file)
-        st.caption(f"Loaded resume ({len(st.session_state.resume_text)} chars)")
-
-    cover_file = st.file_uploader("Upload Base Cover Letter (.docx, .pdf, .txt)", type=["docx", "pdf", "txt"])
-    if cover_file:
-        st.session_state.cover_text = extract_file_text(cover_file)
-        st.caption(f"Loaded cover letter ({len(st.session_state.cover_text)} chars)")
+    st.header("2. Combined Base Document (.docx)")
+    combined_doc = st.file_uploader(
+        "Upload Resume + Cover Letter (one .docx)",
+        type=["docx"],
+        key="combined_docx_upload",
+    )
+    if combined_doc:
+        res_txt, cov_txt = extract_combined_docx(combined_doc)
+        st.session_state.resume_text = res_txt
+        st.session_state.cover_text = cov_txt
+        st.caption(f"Resume: {len(res_txt)} chars  •  Cover Letter: {len(cov_txt)} chars")
+        if not cov_txt:
+            st.info(
+                "No page break or 'Cover Letter' heading was detected—stored the full file in Resume context. "
+                "Add a page break in Word between them for cleaner splitting."
+            )
 
 # --- Main App Tabs ---
 st.title("AI Job Scout & Application Studio")
@@ -457,7 +513,6 @@ with tab_scout:
                 st.session_state.last_query = clean_title
                 st.session_state.last_industry = clean_industry
 
-                # Keep exact title terms so matches stay tight
                 search_q = f"{clean_title} {clean_industry}".strip() if clean_industry else clean_title
                 scrape_kwargs = {
                     "site_name": ["linkedin", "indeed"],
@@ -583,7 +638,6 @@ with tab_scout:
                             st.session_state.applied_ids.add(jid)
                         st.rerun()
 
-                # Step 2: Show Gap Check Form + Final Generate Button
                 if jid in st.session_state.gap_analysis:
                     ga = st.session_state.gap_analysis[jid]
                     with st.expander("Skill-Gap Check (Fill in any real proof before generating)", expanded=True):
