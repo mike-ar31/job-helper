@@ -1,7 +1,8 @@
 streamlit
 google-genai
-requests
-fpdf2
-pypdf
 python-jobspy
+requests
+pypdf
+fpdf2
+python-docx
 beautifulsoup4
