@@ -3,3 +3,4 @@ google-genai
 requests
 fpdf2
 pypdf
+python-jobspy
