@@ -1,214 +1,270 @@
-import streamlit as st
-import requests
-from pypdf import PdfReader
-from fpdf import FPDF
-from google import genai
-from datetime import datetime
 import json
+import urllib.parse
+import requests
+import streamlit as st
+from google import genai
+from jobspy import scrape_jobs
 
-st.set_page_config(page_title="AI Job Scout & Tailor", layout="wide")
+st.set_page_config(page_title="AI Job Scout — Canada", page_icon="🇨🇦", layout="wide")
 
-# Connect to Gemini using your hidden secret key
-if "GEMINI_API_KEY" not in st.secrets:
-    st.error("Missing GEMINI_API_KEY in Streamlit Secrets!")
-    st.stop()
-
-client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 MODEL = "gemini-3.5-flash-lite"
 
-# Helper: Read uploaded PDF/TXT
-def extract_text(uploaded_file):
-    if uploaded_file is None:
-        return ""
-    if uploaded_file.name.endswith(".pdf"):
-        reader = PdfReader(uploaded_file)
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
-    return uploaded_file.read().decode("utf-8", errors="ignore")
+# --- Gemini Client ---
+api_key = st.secrets.get("GEMINI_API_KEY", "")
+if not api_key:
+    st.error("Missing GEMINI_API_KEY in Streamlit Secrets. Add it under Manage app → Settings → Secrets.")
+    st.stop()
 
-# Helper: Turn text into a downloadable PDF
-def make_pdf(text):
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_page()
-    pdf.set_font("Helvetica", size=11)
-    safe_text = text.encode("latin-1", "replace").decode("latin-1")
-    pdf.multi_cell(0, 6, safe_text)
-    return bytes(pdf.output())
+client = genai.Client(api_key=api_key)
 
-# Session state for tracking jobs during the session
-if "jobs" not in st.session_state:
-    st.session_state.jobs = []
-if "applied" not in st.session_state:
-    st.session_state.applied = {}
-if "tailored" not in st.session_state:
-    st.session_state.tailored = {}
+# --- Session State Defaults ---
+for key, default in [
+    ("jobs", []),
+    ("industry_links", []),
+    ("last_query", ""),
+    ("last_industry", ""),
+    ("applied_ids", set()),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default
 
-# --- SIDEBAR: User Preferences & Uploads ---
+# --- Sidebar Controls ---
 with st.sidebar:
     st.header("1. Your Job Preferences")
-    target_title = st.text_input("Target Job Title", placeholder="e.g., Marketing Manager, Software Engineer")
-    industry = st.text_input("Industry", placeholder="e.g., Tech, Healthcare, Finance")
-    salary_range = st.text_input("Target Salary Range", placeholder="e.g., $70k - $95k")
-    extra_notes = st.text_area("Extra Preferences", placeholder="Remote only, startups, specific skills...")
+    target_title = st.text_input(
+        "Target Job Title",
+        placeholder="e.g., Strategy & Operations, Program Manager",
+    )
+    industry = st.text_input(
+        "Industry (optional — blank = all industries)",
+        placeholder="e.g., Banking, Healthcare, Tech, Startups",
+    )
+    salary_range = st.text_input(
+        "Target Salary Range (soft preference)",
+        placeholder="e.g., 120000-150000",
+    )
+    extra_notes = st.text_area(
+        "Extra Preferences",
+        placeholder="Remote only, startups, specific skills...",
+        height=80,
+    )
+
+    col_lim, col_date = st.columns(2)
+    with col_lim:
+        max_results = st.selectbox(
+            "Jobs to show",
+            options=[5, 10, 15, 20, 25, 50],
+            index=1,  # defaults to 10
+        )
+    with col_date:
+        date_filter = st.selectbox(
+            "Posted Date",
+            options=["Anytime", "Last 24 hours", "Last week", "Last month"],
+            index=2,  # defaults to Last week
+        )
+
+    HOURS_MAP = {
+        "Last 24 hours": 24,
+        "Last week": 168,
+        "Last month": 720,
+        "Anytime": None,
+    }
+    hours_old = HOURS_MAP[date_filter]
 
     st.divider()
     st.header("2. Upload Your General Docs")
     resume_file = st.file_uploader("Upload Resume (PDF or TXT)", type=["pdf", "txt"])
     cover_file = st.file_uploader("Upload Cover Letter (PDF or TXT)", type=["pdf", "txt"])
 
-    find_btn = st.button("Find My Top 5 Jobs", type="primary", use_container_width=True)
+    find_btn = st.button("Find My Jobs", type="primary", use_container_width=True)
 
-# --- MAIN DASHBOARD ---
-st.title("AI Job Scout & Auto-Tailor")
-st.caption("Fill out your preferences and upload your resume on the left, then click **Find My Top 5 Jobs**.")
+# --- Main Header ---
+st.title("AI Job Scout — Canada")
+st.caption("Free, live job scouting across LinkedIn, Indeed, Glassdoor, ZipRecruiter + direct Canadian career portals.")
 
+# --- Search & Ranking Logic ---
 if find_btn:
-    if not target_title:
+    if not target_title.strip():
         st.warning("Please enter a Target Job Title first.")
     else:
-        with st.spinner("Scouting live remote jobs and ranking your top 5..."):
-            url = f"https://remotive.com/api/remote-jobs?search={requests.utils.quote(target_title)}&limit=15"
-            resp = requests.get(url, timeout=15)
-            raw_jobs = resp.json().get("jobs", []) if resp.status_code == 200 else []
+        clean_title = target_title.strip()
+        clean_industry = (industry or "").strip()
+        label = clean_industry if clean_industry else "all industries"
 
-            st.info(f"Fetched {len(raw_jobs)} jobs. Calling {MODEL}...")
-            if not raw_jobs:
-                st.error("No jobs found for that title. Try a broader keyword (e.g., 'Developer', 'Designer', 'Sales').")
-            else:
-                compact_jobs = [
-                    {
-                        "id": j["id"],
-                        "title": j["title"],
-                        "company": j["company_name"],
-                        "posted": j["publication_date"][:10],
-                        "salary": j.get("salary", "Not listed"),
-                        "url": j["url"],
-                        "description": j["description"][:1500],
-                    }
-                    for j in raw_jobs
-                ]
-                prompt = f"""
-                Pick the TOP 5 best matching jobs for this candidate:
-                - Target Title: {target_title}
-                - Industry: {industry}
-                - Salary Range: {salary_range}
+        with st.spinner(f"Scouting up to {max_results} jobs across {label} ({date_filter})..."):
+            search_q = clean_title
+            employers = []
+
+            # Only generate industry-specific query + portals if an industry was entered
+            if clean_industry:
+                plan_prompt = f"""
+                You are a Canadian career strategist.
+                Given:
+                - Target Role: {clean_title}
+                - Industry: {clean_industry}
                 - Notes: {extra_notes}
 
-                Return ONLY a valid JSON array of up to 5 objects with keys:
-                "id", "title", "company", "posted", "salary", "url", "match_reason" (1 short sentence).
-
-                Jobs list:
-                {json.dumps(compact_jobs)}
+                Return ONLY valid JSON with:
+                {{
+                  "search_query": "best 2-4 word search query for LinkedIn/Indeed",
+                  "employers": [
+                    {{"name": "Company Name", "careers_domain": "careers.company.com or company.com"}}
+                  ]
+                }}
+                Pick 6 to 8 major Canadian employers or top remote-friendly employers hiring Canadians in {clean_industry}.
                 """
                 try:
-                    ai_resp = client.models.generate_content(model=MODEL, contents=prompt)
-                    cleaned = (ai_resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
-                except Exception as e:
-                    st.error(f"Gemini error: {e}")
-                    st.stop()
-
-                try:
-                    ranked = json.loads(cleaned)
-                    desc_map = {j["id"]: j["description"] for j in compact_jobs}
-                    for r in ranked:
-                        r["description"] = desc_map.get(r.get("id"), "")
-                    st.session_state.jobs = ranked
+                    plan_resp = client.models.generate_content(model=MODEL, contents=plan_prompt)
+                    plan_txt = (plan_resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
+                    plan = json.loads(plan_txt)
+                    search_q = plan.get("search_query") or search_q
+                    employers = plan.get("employers", [])[:8]
                 except Exception:
-                    st.session_state.jobs = compact_jobs[:5]
-# Display Jobs
-for job in st.session_state.jobs:
-    job_id = str(job.get("id", job["url"]))
-    is_applied = job_id in st.session_state.applied
+                    pass
 
-    with st.container(border=True):
-        col1, col2 = st.columns([3, 1])
-        with col1:
-            badge = " — **APPLIED**" if is_applied else ""
-            st.subheader(f"{job['title']} at {job['company']}{badge}")
-            st.write(f"**Posted:** {job.get('posted', 'N/A')} | **Salary:** {job.get('salary', 'Not listed')}")
-            if job.get("match_reason"):
-                st.caption(f"Why it fits: {job['match_reason']}")
+            st.session_state.industry_links = employers
+            st.session_state.last_query = search_q
+            st.session_state.last_industry = clean_industry
 
-        with col2:
-            st.link_button("Open Job Link", job["url"], use_container_width=True)
+            is_rem = bool(extra_notes and "remote" in extra_notes.lower())
+            scrape_kwargs = {
+                "site_name": ["linkedin", "indeed", "glassdoor", "zip_recruiter"],
+                "search_term": search_q,
+                "location": "Canada",
+                "results_wanted": max_results,
+                "country_indeed": "Canada",
+                "is_remote": is_rem,
+                "linkedin_fetch_description": False,
+            }
+            if hours_old is not None:
+                scrape_kwargs["hours_old"] = hours_old
 
-            if not is_applied:
-                if st.button("Mark as Applied", key=f"apply_{job_id}", use_container_width=True):
-                    st.session_state.applied[job_id] = {
-                        "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        "portal_url": job["url"]
-                    }
-                    st.rerun()
-            else:
-                app_info = st.session_state.applied[job_id]
-                st.success(f"Applied {app_info['date']}")
-                portal = st.text_input(
-                    "Status Portal Link",
-                    value=app_info["portal_url"],
-                    key=f"portal_{job_id}"
-                )
-                st.link_button("Track Progress", portal, use_container_width=True)
+            try:
+                df = scrape_jobs(**scrape_kwargs)
+            except Exception as e:
+                st.warning(f"Live board hiccup ({e}). Use the direct job board links below.")
+                df = None
 
-        # Tailor Documents Area
-        with st.expander("Tailor Resume, Cover Letter & Extra Questions"):
-            extra_q = st.text_area(
-                "Paste any extra application questions here (optional):",
-                key=f"q_{job_id}"
-            )
-            if st.button("Generate Tailored PDFs", key=f"gen_{job_id}"):
-                resume_text = extract_text(resume_file)
-                cover_text = extract_text(cover_file)
-                if not resume_text:
-                    st.warning("Please upload your Resume in the left sidebar first.")
+            if df is None or df.empty:
+                st.warning("No live results came back for those filters. Try 'Anytime' for Posted Date or a shorter title.")
+                st.session_state.jobs = []
+                st.rerun()
+
+            compact_jobs = []
+            for idx, row in df.iterrows():
+                min_a = row.get("min_amount")
+                max_a = row.get("max_amount")
+                if min_a and max_a and str(min_a) != "nan" and str(max_a) != "nan":
+                    sal = f"${float(min_a):,.0f} - ${float(max_a):,.0f}"
                 else:
-                    with st.spinner("Tailoring your documents..."):
-                        t_prompt = f"""
-                        Tailor this candidate's resume and cover letter to the job below.
-                        Do NOT invent fake jobs, degrees, or metrics. Only rephrase and emphasize real experience.
+                    sal = "Not listed"
 
-                        JOB: {job['title']} at {job['company']}
-                        DESCRIPTION: {job.get('description', '')}
+                raw_date = str(row.get("date_posted", "")).strip()
+                posted_str = (
+                    raw_date[:10]
+                    if raw_date and raw_date.lower() not in ("nan", "none", "nat")
+                    else "Date not listed"
+                )
 
-                        CANDIDATE RESUME: {resume_text}
-                        CANDIDATE COVER LETTER: {cover_text}
-                        EXTRA QUESTIONS: {extra_q}
+                compact_jobs.append({
+                    "id": str(idx),
+                    "title": str(row.get("title", "")),
+                    "company": str(row.get("company", "")),
+                    "location": str(row.get("location", "Canada")),
+                    "posted": posted_str,
+                    "salary": sal,
+                    "source": str(row.get("site", "")).replace("_", " ").title(),
+                    "url": str(row.get("job_url", "")),
+                    "description": str(row.get("description", ""))[:500],
+                })
 
-                        Return clear plain text formatted with headings:
-                        === RESUME ===
-                        (tailored resume)
-                        === COVER LETTER ===
-                        (tailored cover letter)
-                        === EXTRA ANSWERS ===
-                        (answers if any)
-                        """
-                        out = client.models.generate_content(model=MODEL, contents=t_prompt).text
-                        st.session_state.tailored[job_id] = out
+            # Safe default so the page always shows results even if AI ranking times out
+            st.session_state.jobs = compact_jobs[:max_results]
 
-            if job_id in st.session_state.tailored:
-                full_out = st.session_state.tailored[job_id]
-                parts = full_out.split("=== COVER LETTER ===")
-                res_part = parts[0].replace("=== RESUME ===", "").strip()
-                rest = parts[1] if len(parts) > 1 else ""
-                c_parts = rest.split("=== EXTRA ANSWERS ===")
-                cov_part = c_parts[0].strip()
-                ans_part = c_parts[1].strip() if len(c_parts) > 1 else ""
+            industry_rule = (
+                f"- Industry: {clean_industry} (prefer employers in this industry)"
+                if clean_industry
+                else "- Industry: ANY (do NOT restrict by industry—include matching titles across all sectors)"
+            )
 
-                d1, d2 = st.columns(2)
-                with d1:
-                    st.download_button(
-                        "Download Tailored Resume (PDF)",
-                        data=make_pdf(res_part),
-                        file_name=f"Resume_{job['company']}.pdf",
-                        mime="application/pdf",
-                        key=f"dl_r_{job_id}"
-                    )
-                with d2:
-                    st.download_button(
-                        "Download Cover Letter (PDF)",
-                        data=make_pdf(cov_part or full_out),
-                        file_name=f"CoverLetter_{job['company']}.pdf",
-                        mime="application/pdf",
-                        key=f"dl_c_{job_id}"
-                    )
-                if ans_part:
-                    st.text_area("Answers to Extra Questions:", value=ans_part, height=120, key=f"ans_{job_id}")
+            rank_prompt = f"""
+            You are a strict Canadian recruiter. Rank up to {max_results} best matching jobs for:
+            - Target Role: {clean_title}
+            {industry_rule}
+            - Desired Salary: {salary_range or 'Any'} (DO NOT drop jobs just because salary is "Not listed")
+            - Notes: {extra_notes}
+
+            STRICT RULES:
+            - Reject completely unrelated roles (e.g., reject Customer Service, Retail, or Call Center roles for Strategy/Operations/Corporate searches).
+            - Return ONLY a valid JSON array of up to {max_results} objects with keys: "id", "match_reason" (1 short sentence).
+
+            Jobs:
+            {json.dumps([{"id": j["id"], "title": j["title"], "company": j["company"], "posted": j["posted"], "source": j["source"], "salary": j["salary"], "desc": j["description"]} for j in compact_jobs])}
+            """
+            try:
+                ai_resp = client.models.generate_content(model=MODEL, contents=rank_prompt)
+                cleaned = (ai_resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
+                ranked = json.loads(cleaned)
+                by_id = {j["id"]: j for j in compact_jobs}
+                merged = []
+                for item in ranked[:max_results]:
+                    base = by_id.get(str(item.get("id")))
+                    if base:
+                        base = dict(base)
+                        base["match_reason"] = item.get("match_reason", "")
+                        merged.append(base)
+                if merged:
+                    st.session_state.jobs = merged
+            except Exception as e:
+                st.warning(f"Showing {len(st.session_state.jobs)} matches without AI ranking ({e}).")
+
+            st.rerun()
+
+# --- Render Job Cards ---
+if st.session_state.jobs:
+    st.subheader(f"Showing {len(st.session_state.jobs)} Matching Jobs")
+    for job in st.session_state.jobs:
+        jid = job["id"]
+        is_applied = jid in st.session_state.applied_ids
+        with st.container(border=True):
+            c1, c2 = st.columns([4, 1])
+            with c1:
+                title_label = f"~~{job['title']}~~ (Applied)" if is_applied else job["title"]
+                st.markdown(f"### {title_label}")
+                st.caption(
+                    f"**{job['company']}**  •  📍 {job['location']}  •  "
+                    f"📅 Posted: **{job['posted']}**  •  💰 {job['salary']}  •  🌐 {job['source']}"
+                )
+                if job.get("match_reason"):
+                    st.write(job["match_reason"])
+            with c2:
+                st.link_button("View / Apply", job["url"], use_container_width=True)
+                btn_label = "Undo Applied" if is_applied else "Mark Applied"
+                if st.button(btn_label, key=f"apply_{jid}", use_container_width=True):
+                    if is_applied:
+                        st.session_state.applied_ids.remove(jid)
+                    else:
+                        st.session_state.applied_ids.add(jid)
+                    st.rerun()
+
+# --- Direct Canadian Career Portals & Extra Boards ---
+q_display = st.session_state.last_query or target_title.strip() or "Strategy Operations"
+q_enc = urllib.parse.quote(q_display)
+ind_label = st.session_state.last_industry or "All Industries"
+
+with st.expander(f"🎯 Direct Career Portals ({ind_label}) & Canadian Boards", expanded=bool(st.session_state.industry_links)):
+    if st.session_state.industry_links:
+        st.markdown("**Direct Employer Searches (Auto-picked for your industry)**")
+        for emp in st.session_state.industry_links:
+            name = emp.get("name", "Employer")
+            dom = emp.get("careers_domain", "")
+            g_query = urllib.parse.quote(f'site:{dom} "{q_display}" careers OR jobs')
+            st.markdown(f"* [{name} — Live {q_display} Roles](https://www.google.com/search?q={g_query})")
+
+    st.markdown("**Canadian & Startup Job Boards**")
+    st.markdown(
+        f"* [Canada Job Bank](https://www.jobbank.gc.ca/jobsearch/jobsearch?searchstring={q_enc})\n"
+        f"* [Workopolis](https://www.workopolis.com/jobsearch/find-jobs?ak={q_enc}&l=Canada)\n"
+        f"* [ZipRecruiter Canada](https://www.ziprecruiter.ca/jobs-search?search={q_enc}&location=Canada)\n"
+        f"* [Wellfound (Startups & Remote)](https://wellfound.com/jobs?q={q_enc})"
+    )
