@@ -91,39 +91,41 @@ def build_application_pdf(job_title: str, company: str, content_sections: dict) 
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.set_margins(15, 15, 15)
 
-    first = True
     for section_title, body in content_sections.items():
         if not body or not body.strip():
             continue
-        pdf.add_page() if first else pdf.add_page()
-        first = False
+        pdf.add_page()
+        w = pdf.epw  # Full printable width between left and right margins
 
+        pdf.set_x(pdf.l_margin)
         pdf.set_font("Helvetica", "B", 14)
-        pdf.multi_cell(0, 8, clean_pdf_text(section_title))
+        pdf.multi_cell(w, 8, clean_pdf_text(section_title))
+
+        pdf.set_x(pdf.l_margin)
         pdf.set_font("Helvetica", "I", 10)
         pdf.set_text_color(90, 90, 90)
-        pdf.multi_cell(0, 6, clean_pdf_text(f"Tailored for: {job_title} at {company}"))
+        pdf.multi_cell(w, 6, clean_pdf_text(f"Tailored for: {job_title} at {company}"))
         pdf.set_text_color(0, 0, 0)
         pdf.ln(3)
-        pdf.line(15, pdf.get_y(), 195, pdf.get_y())
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.l_margin + w, pdf.get_y())
         pdf.ln(5)
 
         pdf.set_font("Helvetica", size=10)
         for line in body.splitlines():
             line_clean = clean_pdf_text(line.strip())
+            pdf.set_x(pdf.l_margin)
             if not line_clean:
                 pdf.ln(3)
                 continue
             if line_clean.startswith("### ") or line_clean.startswith("## ") or line_clean.startswith("# "):
                 pdf.ln(2)
                 pdf.set_font("Helvetica", "B", 11)
-                pdf.multi_cell(0, 6, re.sub(r"^#+\s*", "", line_clean))
+                pdf.multi_cell(w, 6, re.sub(r"^#+\s*", "", line_clean))
                 pdf.set_font("Helvetica", size=10)
             else:
-                pdf.multi_cell(0, 5.2, line_clean.replace("**", ""))
+                pdf.multi_cell(w, 5.2, line_clean.replace("**", ""))
 
     return bytes(pdf.output())
-
 
 def get_candidate_context() -> str:
     qa_lines = []
