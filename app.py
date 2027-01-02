@@ -39,8 +39,36 @@ DEEP_QUESTIONS = [
     ("q12", "What are 2–3 concrete outcomes you want to be able to brag about 12 months into your next role?"),
 ]
 
+DOMAIN_TIERS = {
+    "banking": [
+        (3, [
+            "rbc", "royal bank", "td ", "toronto-dominion", "bmo", "bank of montreal",
+            "scotiabank", "bank of nova scotia", "cibc", "national bank", "desjardins",
+            "tangerine", "simplii", "eq bank", "laurentian", "hsbc", "jpmorgan",
+            "jp morgan", "citibank", "citi", "bank of america", "capital one", "bank of canada",
+        ]),
+        (2, [
+            "wealth", "asset management", "brokerage", "questrade", "wealthsimple",
+            "fidelity", "manulife", "sun life", "intact", "aviva", "insurance",
+            "oliver wyman", "bcg", "bain", "mckinsey", "deloitte", "pwc", "ey", "kpmg",
+            "capco", "accenture", "financial services", "capital markets",
+        ]),
+        (1, [
+            "payments", "fintech", "interac", "mastercard", "visa", "stripe", "adyen",
+            "nuvei", "moneris", "lending", "credit", "treasury", "risk", "merchant",
+        ]),
+    ]
+}
+
+NEGATIVE_ROLE_TERMS = [
+    "tax", "audit", "accountant", "cpa", "labour relations", "labor relations",
+    "warehouse", "letter carrier", "forklift", "store manager", "retail associate",
+    "nursing", "pharmacist", "dental", "truck driver",
+]
+
 for key, default in [
     ("jobs", []),
+    ("source_counts", {}),
     ("last_query", ""),
     ("applied_ids", set()),
     ("gap_analysis", {}),
@@ -148,34 +176,85 @@ def get_candidate_context() -> str:
     )
 
 
-def fetch_duckduckgo_linkedin_links(query: str, location: str, max_items: int = 10) -> list[dict]:
-    """Best-effort free discovery of LinkedIn job URLs indexed via search (no API key)."""
-    q = f'site:linkedin.com/jobs "{query}" "{location}"'
+def fetch_serpapi_google_jobs(query: str, location: str) -> list[dict]:
+    """Optional Google Jobs feed via SerpAPI (requires SERPAPI_KEY in Streamlit Secrets)."""
+    serp_key = st.secrets.get("SERPAPI_KEY", "")
+    if not serp_key:
+        return []
     try:
         resp = requests.get(
-            "https://html.duckduckgo.com/html/",
-            params={"q": q},
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=12,
+            "https://serpapi.com/search.json",
+            params={
+                "engine": "google_jobs",
+                "q": f"{query} {location}",
+                "location": location,
+                "gl": "ca",
+                "hl": "en",
+                "api_key": serp_key,
+            },
+            timeout=15,
         )
         resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        rows = resp.json().get("jobs_results", [])
         out = []
-        for i, a in enumerate(soup.select("a.result__a")[:max_items]):
-            href = a.get("href") or ""
-            title = a.get_text(" ", strip=True)
-            if "linkedin.com/jobs" in href and title:
-                out.append({
-                    "id": f"ddg_{i}",
-                    "title": title,
-                    "company": "LinkedIn (via Search)",
-                    "location": location,
-                    "is_remote": "remote" in title.lower(),
-                    "posted": "Indexed",
-                    "source": "LinkedIn Index",
-                    "url": href,
-                    "description": title,
-                })
+        for i, r in enumerate(rows):
+            apply_opts = r.get("apply_options") or []
+            url = (apply_opts[0].get("link") if apply_opts else "") or r.get("share_link") or ""
+            ext = r.get("detected_extensions") or {}
+            out.append({
+                "id": f"gjobs_{i}_{abs(hash(url or r.get('title', '')))}",
+                "title": r.get("title", ""),
+                "company": r.get("company_name", ""),
+                "location": r.get("location", location),
+                "is_remote": "work from home" in str(ext.get("schedule_type", "")).lower()
+                or "remote" in str(r.get("location", "")).lower(),
+                "posted": ext.get("posted_at") or "Recent",
+                "salary_raw": ext.get("salary") or "",
+                "source": f"Google Jobs ({r.get('via') or 'Web'})",
+                "url": url,
+                "description": (r.get("description") or "")[:1800],
+            })
+        return out
+    except Exception:
+        return []
+
+
+def fetch_jsearch_jobs(query: str, location: str, date_filter: str) -> list[dict]:
+    """Optional JSearch feed via RapidAPI (requires RAPIDAPI_KEY in Streamlit Secrets)."""
+    rapid_key = st.secrets.get("RAPIDAPI_KEY", "")
+    if not rapid_key:
+        return []
+    date_map = {"Last 24 hours": "today", "Last week": "week", "Last month": "month", "Anytime": "all"}
+    try:
+        resp = requests.get(
+            "https://jsearch.p.rapidapi.com/search",
+            headers={"X-RapidAPI-Key": rapid_key, "X-RapidAPI-Host": "jsearch.p.rapidapi.com"},
+            params={
+                "query": f"{query} in {location}",
+                "page": "1",
+                "num_pages": "1",
+                "date_posted": date_map.get(date_filter, "week"),
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        rows = resp.json().get("data", [])
+        out = []
+        for r in rows:
+            min_s, max_s = r.get("job_min_salary"), r.get("job_max_salary")
+            sal = f"{min_s}-{max_s}" if (min_s and max_s) else ""
+            out.append({
+                "id": f"js_{r.get('job_id', '')}",
+                "title": r.get("job_title", ""),
+                "company": r.get("employer_name", ""),
+                "location": f"{r.get('job_city') or ''}, {r.get('job_state') or ''}".strip(", "),
+                "is_remote": bool(r.get("job_is_remote")),
+                "posted": (r.get("job_posted_at_datetime_utc") or "")[:10] or "Recent",
+                "salary_raw": sal,
+                "source": r.get("job_publisher") or "JSearch",
+                "url": r.get("job_apply_link") or "",
+                "description": (r.get("job_description") or "")[:1800],
+            })
         return out
     except Exception:
         return []
@@ -188,8 +267,8 @@ def run_multi_query_scout(
     location: str,
     hours_old,
     remote_mode: str,
-) -> list[dict]:
-    """Free multi-query Indeed fan-out + best-effort indexed LinkedIn links."""
+    date_filter: str,
+) -> tuple[list[dict], dict]:
     seniorities = [s.strip() for s in seniorities_raw.split(",") if s.strip()] or ["Manager"]
     focus = (role_focus or "Strategy & Operations").strip()
     ind = (industry or "").strip()
@@ -198,27 +277,31 @@ def run_multi_query_scout(
     if "bank" in ind.lower():
         queries.extend([
             f"{seniorities[0]} Strategy Bank",
-            f"{seniorities[0]} Business Transformation",
-            f"{seniorities[0]} Strategy Financial Services",
+            f"{seniorities[0]} Transformation Financial Services",
+            f"{seniorities[0]} Payments Operations",
         ])
     elif ind:
         queries.append(f"{seniorities[0]} {focus} {ind}")
 
     seen_keys = set()
     pool = []
+    counts = {"google_jobs": 0, "jsearch": 0, "indeed": 0}
 
-    def _add_jobs(items: list[dict]):
+    def _add(items: list[dict], bucket: str):
+        added = 0
         for j in items:
             url = (j.get("url") or "").split("?")[0].strip().lower()
             key = url or f"{(j.get('title') or '').lower()}|{(j.get('company') or '').lower()}"
             if key and key not in seen_keys:
                 seen_keys.add(key)
                 pool.append(j)
+                added += 1
+        counts[bucket] += added
 
-    # 1) Best-effort indexed LinkedIn links
-    _add_jobs(fetch_duckduckgo_linkedin_links(f"{seniorities[0]} {focus}", location))
+    for q in queries[:2]:
+        _add(fetch_serpapi_google_jobs(f"{q} {ind}".strip(), location), "google_jobs")
+        _add(fetch_jsearch_jobs(f"{q} {ind}".strip(), location, date_filter), "jsearch")
 
-    # 2) Multi-query Indeed fan-out
     for q in list(dict.fromkeys(queries)):
         kw = {
             "site_name": ["indeed"],
@@ -252,6 +335,12 @@ def run_multi_query_scout(
                 if raw_date and raw_date.lower() not in ("nan", "none", "nat")
                 else "Recent"
             )
+            min_a, max_a = row.get("min_amount"), row.get("max_amount")
+            sal = (
+                f"${float(min_a):,.0f} - ${float(max_a):,.0f}"
+                if (min_a and max_a and str(min_a) != "nan" and str(max_a) != "nan")
+                else ""
+            )
             batch.append({
                 "id": f"ind_{len(pool)}_{idx}",
                 "title": str(row.get("title", "")),
@@ -259,59 +348,115 @@ def run_multi_query_scout(
                 "location": str(row.get("location", location)),
                 "is_remote": is_rem,
                 "posted": posted,
+                "salary_raw": sal,
                 "source": "Indeed",
                 "url": str(row.get("job_url", "")),
                 "description": str(row.get("description", ""))[:1800],
             })
-        _add_jobs(batch)
+        _add(batch, "indeed")
 
-    return pool
+    return pool, counts
 
 
-def ai_filter_and_rank(
+def _parse_salary_band(band_str: str) -> tuple[float | None, float | None]:
+    nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]{3,}", band_str or "")]
+    if not nums:
+        return None, None
+    if len(nums) == 1:
+        return nums[0], nums[0]
+    return min(nums), max(nums)
+
+
+def _domain_tier(job: dict, industry: str) -> int:
+    ind_l = (industry or "").lower()
+    if "bank" not in ind_l and "financ" not in ind_l:
+        return 2
+    blob = f"{job.get('company', '')} {job.get('title', '')} {job.get('description', '')}".lower()
+    for tier_score, terms in DOMAIN_TIERS["banking"]:
+        if any(t in blob for t in terms):
+            return tier_score
+    return 0
+
+
+def score_and_rank_jobs(
     pool: list[dict],
     seniorities_raw: str,
     role_focus: str,
     industry: str,
+    salary_band: str,
     max_results: int,
-) -> list[dict]:
-    if not pool:
-        return []
-    compact = [
-        {"id": j["id"], "title": j["title"], "company": j["company"], "desc": j["description"][:450]}
-        for j in pool[:80]
-    ]
-    prompt = f"""
-    You are a strict Canadian recruiter filtering jobs.
-    - Desired Seniority / Titles: {seniorities_raw}
-    - Desired Role / Function: {role_focus}
-    - Target Industry: {industry or 'ANY'}
-
-    STRICT RULES:
-    1. Keep ONLY roles that genuinely fit "{role_focus}" (e.g., strategy, operations, transformation, business planning, GTM, program/project management, commercial strategy).
-    2. HARD REJECT unrelated functions like Tax, Audit, Accounting, Labour Relations, Supply Chain Warehouse, Letter Carrier, Retail Store, or Software Engineering.
-    3. If Target Industry is "Banking", strongly prioritize banks (RBC, TD, BMO, Scotiabank, CIBC, National Bank, Tangerine, Capital One, JPMorgan, Citibank), then brokerages/insurance/consulting/payments.
-    4. Return up to {max_results} best matches as ONLY a valid JSON array:
-       [{{"id": "...", "match_reason": "1 short sentence explaining fit"}}]
-
-    Jobs:
-    {json.dumps(compact)}
+) -> tuple[list[dict], list[dict]]:
     """
-    try:
-        resp = client.models.generate_content(model=MODEL, contents=prompt)
-        cleaned = (resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
-        ranked = json.loads(cleaned)
-        by_id = {j["id"]: j for j in pool}
-        out = []
-        for item in ranked:
-            base = by_id.get(str(item.get("id")))
-            if base:
-                base = dict(base)
-                base["match_reason"] = item.get("match_reason", "")
-                out.append(base)
-        return out[:max_results] if out else pool[:max_results]
-    except Exception:
-        return pool[:max_results]
+    Deterministic cascade:
+    Title/Seniority > Role Keywords (title 3x, desc 1x) > Domain Tier (Banking -> Adjacent -> Payments) > Salary Band.
+    Returns (primary_matches, near_matches).
+    """
+    seniorities = [s.strip().lower() for s in seniorities_raw.split(",") if s.strip()]
+    focus_terms = [t.strip().lower() for t in re.split(r"[,/&]+", role_focus or "") if t.strip()]
+    sal_min, sal_max = _parse_salary_band(salary_band)
+
+    scored = []
+    for j in pool:
+        title_l = (j.get("title") or "").lower()
+        desc_l = (j.get("description") or "").lower()
+        blob_l = f"{title_l} {desc_l}"
+
+        neg_hit = any(term in blob_l for term in NEGATIVE_ROLE_TERMS)
+        sen_hit = any(s in title_l for s in seniorities) if seniorities else True
+        title_kw_hits = sum(1 for k in focus_terms if k in title_l)
+        desc_kw_hits = sum(1 for k in focus_terms if k in desc_l)
+        tier = _domain_tier(j, industry)
+
+        sal_bonus = 0.0
+        job_nums = [float(n.replace(",", "")) for n in re.findall(r"\d{2,3}[,.]?\d{0,3}", j.get("salary_raw") or "")]
+        if sal_min and job_nums:
+            avg_j = sum(job_nums) / len(job_nums)
+            if avg_j < 1000:
+                avg_j *= 1000
+            if (sal_min * 0.8) <= avg_j <= ((sal_max or sal_min) * 1.35):
+                sal_bonus = 8.0
+
+        score = (
+            (35.0 if sen_hit else 0.0)
+            + (title_kw_hits * 18.0)
+            + (desc_kw_hits * 5.0)
+            + (tier * 12.0)
+            + sal_bonus
+            - (45.0 if neg_hit else 0.0)
+        )
+        reasons = []
+        if sen_hit:
+            reasons.append("Title seniority match")
+        if title_kw_hits:
+            reasons.append("Role in title")
+        elif desc_kw_hits:
+            reasons.append("Role in description")
+        if "bank" in (industry or "").lower():
+            tier_lbl = {3: "Core bank", 2: "Wealth/Ins./Consult.", 1: "Payments/Fintech"}.get(tier, "Broader")
+            reasons.append(tier_lbl)
+        item = dict(j)
+        item["score"] = score
+        item["tier"] = tier
+        item["neg_hit"] = neg_hit
+        item["match_reason"] = " • ".join(reasons) if reasons else "Expanded match"
+        scored.append(item)
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+
+    # Tiered expansion if banking pool is sparse
+    primary = [x for x in scored if not x["neg_hit"] and (x["tier"] >= 2 or (x["tier"] >= 1 and (x["title_kw_hits"] if "title_kw_hits" in x else True)))]
+    if "bank" in (industry or "").lower():
+        for min_tier in (3, 2, 1, 0):
+            cand = [x for x in scored if not x["neg_hit"] and x["tier"] >= min_tier and x["score"] >= 25]
+            if len(cand) >= min(5, max_results):
+                primary = cand
+                break
+        if not primary:
+            primary = [x for x in scored if not x["neg_hit"]][:max_results]
+
+    primary_ids = {x["id"] for x in primary[:max_results]}
+    near = [x for x in scored if x["id"] not in primary_ids][: min(5, max_results)]
+    return primary[:max_results], near
 
 
 def run_skill_gap_check(job_title: str, company: str, job_desc: str) -> dict:
@@ -353,9 +498,7 @@ def _header_html(hdr: dict) -> str:
 
 
 def _trim_resume_for_one_page(data: dict) -> dict:
-    """Enforces a 1-page resume budget so the PDF stays 2 pages total."""
     trimmed = json.loads(json.dumps(data))
-
     exp = trimmed.get("experience") or []
     for i, job in enumerate(exp):
         bullets = [b.strip() for b in (job.get("bullets") or []) if str(b).strip()]
@@ -507,7 +650,7 @@ def generate_application_packet(
     2. Rewrite bullets with ATS keywords for {job_title}; never fabricate credentials or metrics.
     3. Write balanced bullets and paragraphs so lines fill nicely down the page without 1-word orphan trailing lines.
     4. Do NOT include "Tailored Resume", "Tailored Cover Letter", or "Tailored for:" labels.
-    5. Do NOT repeat the candidate's location/LinkedIn inside cover_letter_paragraphs (the top header already shows it).
+    5. Do NOT repeat the candidate's location/LinkedIn inside cover_letter_paragraphs.
 
     Return ONLY valid JSON:
     {{
@@ -552,7 +695,7 @@ with st.sidebar:
         placeholder="e.g., Strategy & Operations, Transformation",
     )
     industry = st.text_input(
-        "Industry (optional)",
+        "Industry / Domain",
         value="Banking",
         placeholder="e.g., Banking, Tech, Healthcare",
     )
@@ -562,7 +705,7 @@ with st.sidebar:
     location_input = st.text_input("Custom Location", value="Toronto, ON") if loc_choice == "Custom..." else loc_choice
 
     remote_mode = st.selectbox("Workplace Type", ["Any", "Remote only", "On-site / Hybrid only"], index=0)
-    salary_range = st.text_input("Target Salary (soft)", placeholder="e.g., 130000-150000")
+    salary_range = st.text_input("Target Salary Band (soft)", placeholder="e.g., 130000-150000")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -604,19 +747,31 @@ tab_scout, tab_profile, tab_custom, tab_qa = st.tabs([
 
 with tab_scout:
     if find_btn:
-        with st.spinner("Running free multi-query search & AI relevance filter..."):
-            pool = run_multi_query_scout(
-                seniorities_raw, role_focus, industry, location_input, hours_old, remote_mode
+        with st.spinner("Running Google Jobs (if configured), JSearch (if configured) & multi-query Indeed fan-out..."):
+            pool, counts = run_multi_query_scout(
+                seniorities_raw, role_focus, industry, location_input, hours_old, remote_mode, date_filter
             )
-            st.session_state.jobs = ai_filter_and_rank(pool, seniorities_raw, role_focus, industry, max_results)
+            primary, near = score_and_rank_jobs(
+                pool, seniorities_raw, role_focus, industry, salary_range, max_results
+            )
+            st.session_state.jobs = primary
+            st.session_state.near_jobs = near
+            st.session_state.source_counts = counts
             st.session_state.last_query = f"{seniorities_raw} {role_focus} {industry}".strip()
             st.rerun()
 
-    q_enc = urllib.parse.quote(st.session_state.last_query or f"{role_focus} {industry}".strip())
-    loc_enc = urllib.parse.quote(location_input)
+    q_gjobs = urllib.parse.quote(f"{seniorities_raw} {role_focus} {industry} {location_input}".strip())
+    q_li = urllib.parse.quote(f"{seniorities_raw} {role_focus}".strip())
+    loc_li = urllib.parse.quote(location_input)
+    sc = st.session_state.source_counts
+    counts_txt = (
+        f"Feeds: Google Jobs ({sc.get('google_jobs', 0)}), JSearch ({sc.get('jsearch', 0)}), Indeed ({sc.get('indeed', 0)}). "
+        if sc else ""
+    )
     st.caption(
-        f"Free Indeed fan-out + indexed LinkedIn links. "
-        f"[Open LinkedIn Jobs directly](https://www.linkedin.com/jobs/search/?keywords={q_enc}&location={loc_enc})."
+        f"{counts_txt}"
+        f"[Open Google Jobs (udm=jobs)](https://www.google.com/search?udm=jobs&q={q_gjobs}) • "
+        f"[Open LinkedIn Jobs](https://www.linkedin.com/jobs/search/?keywords={q_li}&location={loc_li})"
     )
 
     for job in st.session_state.jobs:
@@ -625,13 +780,82 @@ with tab_scout:
             c1, c2 = st.columns([3.5, 1.5])
             with c1:
                 st.markdown(f"### {job['title']}")
-                st.caption(f"**{job['company']}** • 📍 {job['location']} • 📅 {job['posted']} • 🌐 {job['source']}")
+                sal_disp = f" • 💰 {job['salary_raw']}" if job.get("salary_raw") else ""
+                st.caption(f"**{job['company']}** • 📍 {job['location']} • 📅 {job['posted']}{sal_disp} • 🌐 {job['source']}")
                 if job.get("match_reason"):
                     st.write(job["match_reason"])
             with c2:
-                st.link_button("Open Posting", job["url"], use_container_width=True)
+                if job.get("url"):
+                    st.link_button("Open Posting", job["url"], use_container_width=True)
                 if st.button("1) Check Skill Gaps", key=f"gap_{jid}", use_container_width=True):
                     st.session_state.gap_analysis[jid] = run_skill_gap_check(job["title"], job["company"], job["description"])
 
             if jid in st.session_state.gap_analysis:
-                ga = st.session_state.gap_analysis
+                ga = st.session_state.gap_analysis[jid]
+                with st.expander("Skill-Gap Check", expanded=True):
+                    if ga.get("matched"):
+                        st.success("Matched: " + ", ".join(ga["matched"]))
+                    ans_map = st.session_state.gap_answers.setdefault(jid, {})
+                    for i, g in enumerate(ga.get("gaps", [])):
+                        sk = g.get("skill", f"Skill {i+1}")
+                        ans_map[sk] = st.text_input(f"{sk}: {g.get('prompt', '')}", value=ans_map.get(sk, ""), key=f"ga_{jid}_{i}")
+                    if st.button("2) Generate PDF Packet", key=f"gen_{jid}", type="primary"):
+                        with st.spinner("Rendering PDF..."):
+                            pdf_bytes, fname = generate_application_packet(
+                                job["title"], job["company"], job["description"], ans_map, resume_pages=resume_pages
+                            )
+                            st.session_state.generated_pdfs[jid] = (pdf_bytes, fname)
+
+            if jid in st.session_state.generated_pdfs:
+                pdf_bytes, fname = st.session_state.generated_pdfs[jid]
+                st.download_button(f"⬇️ Download {fname}", pdf_bytes, file_name=fname, mime="application/pdf", key=f"dl_{jid}")
+
+    near_jobs = st.session_state.get("near_jobs") or []
+    if near_jobs:
+        with st.expander("Near Matches (Expanded Domain / Verify Fit)", expanded=False):
+            for job in near_jobs:
+                st.markdown(f"**{job['title']}** — {job['company']} ({job['location']}) • *{job['match_reason']}*")
+                if job.get("url"):
+                    st.link_button("Open Posting", job["url"], key=f"near_{job['id']}")
+
+with tab_profile:
+    li_file = st.file_uploader("Upload LinkedIn Profile PDF or TXT", type=["pdf", "txt"])
+    if li_file:
+        st.session_state.linkedin_text = extract_file_text(li_file)
+    for qid, qtext in DEEP_QUESTIONS:
+        st.session_state.profile_answers[qid] = st.text_area(qtext, value=st.session_state.profile_answers.get(qid, ""), key=f"qa_{qid}", height=75)
+
+with tab_custom:
+    c_title = st.text_input("Job Title", key="ct")
+    c_company = st.text_input("Company", key="cc")
+    c_url = st.text_input("Job URL (optional)", key="cu")
+    c_raw = st.text_area("Raw Job Description", key="cr", height=180)
+    if st.button("1) Check Skill Gaps", key="cgap"):
+        txt = c_raw.strip() or (fetch_text_from_url(c_url.strip()) if c_url.strip() else "")
+        if txt:
+            st.session_state.custom_gap = run_skill_gap_check(c_title or "Role", c_company or "Company", txt)
+    if st.session_state.custom_gap:
+        for i, g in enumerate(st.session_state.custom_gap.get("gaps", [])):
+            sk = g.get("skill", f"Skill {i+1}")
+            st.session_state.custom_gap_answers[sk] = st.text_input(f"{sk}: {g.get('prompt', '')}", key=f"cga_{i}")
+    if st.button("2) Generate PDF Packet", key="cgen", type="primary"):
+        txt = c_raw.strip() or (fetch_text_from_url(c_url.strip()) if c_url.strip() else "")
+        if txt:
+            pdf_bytes, fname = generate_application_packet(
+                c_title or "Role", c_company or "Company", txt, st.session_state.custom_gap_answers, resume_pages=resume_pages
+            )
+            st.session_state.custom_pdf = (pdf_bytes, fname)
+    if st.session_state.custom_pdf:
+        pdf_bytes, fname = st.session_state.custom_pdf
+        st.download_button(f"⬇️ Download {fname}", pdf_bytes, file_name=fname, mime="application/pdf")
+
+with tab_qa:
+    app_q = st.text_area("Employer Application Question", height=100)
+    if st.button("Draft Answer", type="primary") and app_q.strip():
+        prompt = (
+            f"Answer this job application question using ONLY truthful facts below. "
+            f"If insufficient info exists, start with '### Not Enough Info Yet' and list what is missing.\n\n"
+            f"QUESTION: {app_q}\n\nCONTEXT:\n{get_candidate_context()[:14000]}"
+        )
+        resp = client.models.generate_content(model=MODEL, contents=prompt)
+        st.markdown(resp.text or "")
