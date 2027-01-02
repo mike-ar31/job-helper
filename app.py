@@ -128,7 +128,8 @@ def extract_combined_docx(uploaded_file) -> tuple[str, str]:
 
 def sanitize_filename_part(text: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', " ", (text or "").strip())
-    return re.sub(r"\s+", " ", cleaned).strip()[:80] or "Role"
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:60] if cleaned else ""
 
 
 def fetch_text_from_url(url: str) -> str:
@@ -189,18 +190,17 @@ def _parse_json_response(raw: str) -> dict:
     return json.loads(cleaned)
 
 
-def generate_followup_questions(job_title: str, company: str, job_desc: str) -> dict:
+def generate_followup_questions(job_desc: str) -> dict:
     prompt = f"""
     You are an executive resume strategist and ATS specialist.
-    Analyze the target job against the candidate's resume, LinkedIn profile, master computer/technical skills bank, and Q&A bank.
+    Analyze the job description against the candidate's resume, LinkedIn profile, master computer/technical skills bank, and Q&A bank.
     Identify:
-    1. Core ATS keywords/themes already supported (including matching tools from the Master Skills Bank).
+    1. Core ATS keywords/themes already supported.
     2. 4–6 fast, high-leverage follow-up questions to extract real, truthful proof or framing
        for missing/under-emphasized requirements so the candidate can be positioned as a top fit.
 
-    TARGET ROLE: {job_title or 'Not specified'} at {company or 'Not specified'}
     JOB DESCRIPTION:
-    {job_desc[:6000]}
+    {job_desc[:6500]}
 
     CANDIDATE CONTEXT:
     {get_candidate_context()[:16000]}
@@ -224,39 +224,46 @@ def _header_html(hdr: dict) -> str:
     email = html.escape(hdr.get("email") or "")
     phone = html.escape(hdr.get("phone") or "")
     right_lines = "<br>".join(x for x in [loc, li] if x)
-    contact_line = "  |  ".join(x for x in [email, phone] if x)
     return f"""
     <div class="doc-header">
       <div class="hdr-top">
         <div class="hdr-name">{name}</div>
         <div class="hdr-right">{right_lines}</div>
       </div>
-      <div class="hdr-sub">{contact_line}</div>
+      <div class="hdr-sub">
+        <span>{email}</span>
+        <span>{phone}</span>
+      </div>
     </div>
     """
 
 
 def _trim_resume_for_one_page(data: dict) -> dict:
+    """Balances content to fill 1 full letter page cleanly without overflowing."""
     trimmed = json.loads(json.dumps(data))
     exp = trimmed.get("experience") or []
+    caps = [4, 3, 2]
     for i, job in enumerate(exp):
         bullets = [b.strip() for b in (job.get("bullets") or []) if str(b).strip()]
-        job["bullets"] = bullets[: (3 if i == 0 else 2)]
+        cap = caps[i] if i < len(caps) else 2
+        job["bullets"] = bullets[:cap]
     trimmed["experience"] = exp[:3]
 
     edu = trimmed.get("education") or []
-    for ed in edu:
-        ed["details"] = [d.strip() for d in (ed.get("details") or []) if str(d).strip()][:1]
+    for i, ed in enumerate(edu):
+        details = [d.strip() for d in (ed.get("details") or []) if str(d).strip()]
+        ed["details"] = details[: (2 if i == 0 else 1)]
     trimmed["education"] = edu[:2]
 
     lead = trimmed.get("leadership") or []
     for ld in lead:
-        ld["bullets"] = [b.strip() for b in (ld.get("bullets") or []) if str(b).strip()][:1]
+        ld["bullets"] = [b.strip() for b in (ld.get("bullets") or []) if str(b).strip()][:2]
     trimmed["leadership"] = lead[:2]
 
+    # Ensure each OTHER INFORMATION row stays crisp and fits on 1 line
     other = trimmed.get("other_info") or {}
-    keep_keys = ["Languages", "Skills", "Computer", "Certifications"]
-    trimmed["other_info"] = {k: other[k] for k in keep_keys if other.get(k)}
+    keep_keys = ["Languages", "Skills", "Computer", "Certifications", "Interests"]
+    trimmed["other_info"] = {k: str(other[k]).strip() for k in keep_keys if str(other.get(k, "")).strip()}
     return trimmed
 
 
@@ -293,7 +300,8 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
     lead_html = render_entries(payload.get("leadership", []), "org", "role", "bullets")
 
     other_rows = "".join(
-        f'<div class="other-row"><span class="other-k">{html.escape(k)}:</span> {html.escape(v)}</div>'
+        f'<div class="other-row"><span class="other-k">{html.escape(k)}:</span>'
+        f'<span class="other-v">{html.escape(v)}</span></div>'
         for k, v in (payload.get("other_info") or {}).items()
         if str(v).strip()
     )
@@ -305,13 +313,13 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
     )
 
     if resume_pages == 1:
-        page_margin = "0.34in 0.46in"
-        res_fs, res_lh, entry_mb, sec_mt, sec_mb = "8.3pt", "1.14", "3.2pt", "7.5pt", "2.5pt"
-        hdr_mb, li_mb = "6pt", "1.3pt"
+        page_margin = "0.42in 0.52in"
+        res_fs, res_lh, entry_mb, sec_mt, sec_mb = "9.1pt", "1.22", "6pt", "11pt", "3.5pt"
+        hdr_mb, li_mb = "9pt", "1.8pt"
     else:
-        page_margin = "0.46in 0.52in"
-        res_fs, res_lh, entry_mb, sec_mt, sec_mb = "9.8pt", "1.34", "8pt", "14pt", "4pt"
-        hdr_mb, li_mb = "11pt", "2.2pt"
+        page_margin = "0.48in 0.55in"
+        res_fs, res_lh, entry_mb, sec_mt, sec_mb = "10.0pt", "1.34", "8.5pt", "15pt", "4.5pt"
+        hdr_mb, li_mb = "11pt", "2.4pt"
 
     html_doc = f"""<!DOCTYPE html>
     <html>
@@ -319,16 +327,22 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
       <meta charset="utf-8">
       <style>
         @page {{ size: letter; margin: {page_margin}; }}
-        * {{ font-family: "Liberation Serif", "Times New Roman", Times, Georgia, serif; box-sizing: border-box; }}
+        * {{
+          font-family: "Liberation Serif", "Times New Roman", Times, Georgia, serif;
+          box-sizing: border-box;
+        }}
         body {{ color: #111; margin: 0; }}
         .doc-header {{ margin-bottom: {hdr_mb}; }}
         .hdr-top {{
           display: flex; justify-content: space-between; align-items: flex-end;
-          border-bottom: 1.4pt solid #111; padding-bottom: 2.5pt;
+          border-bottom: 1.5pt solid #111; padding-bottom: 2.5pt;
         }}
-        .hdr-name {{ font-size: 16.5pt; font-weight: bold; }}
-        .hdr-right {{ text-align: right; font-size: 8.4pt; line-height: 1.15; white-space: nowrap; }}
-        .hdr-sub {{ display: flex; justify-content: space-between; font-size: 8.4pt; padding-top: 2pt; }}
+        .hdr-name {{ font-size: 20pt; font-weight: bold; line-height: 1.05; }}
+        .hdr-right {{ text-align: right; font-size: 8.8pt; line-height: 1.18; white-space: nowrap; }}
+        .hdr-sub {{
+          display: flex; justify-content: space-between;
+          font-size: 8.8pt; padding-top: 2.5pt;
+        }}
         .resume-page {{
           font-size: {res_fs}; line-height: {res_lh};
           page-break-after: always; break-after: page;
@@ -336,8 +350,8 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
         .section-block {{ margin-top: {sec_mt}; }}
         .section-block:first-of-type {{ margin-top: 4pt; }}
         h2 {{
-          font-size: 9.2pt; font-weight: bold; text-transform: uppercase;
-          text-decoration: underline; margin: 0 0 {sec_mb} 0; letter-spacing: 0.35pt;
+          font-size: 9.8pt; font-weight: bold; text-transform: uppercase;
+          text-decoration: underline; margin: 0 0 {sec_mb} 0; letter-spacing: 0.3pt;
           break-after: avoid;
         }}
         .entry {{ margin-bottom: {entry_mb}; break-inside: avoid; }}
@@ -345,12 +359,19 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
         .bold {{ font-weight: bold; }}
         .italic {{ font-style: italic; }}
         .right {{ white-space: nowrap; text-align: right; }}
-        ul {{ margin: 1.5pt 0 0 0; padding-left: 14pt; }}
+        ul {{ margin: 2pt 0 0 0; padding-left: 16pt; }}
         li {{ margin-bottom: {li_mb}; orphans: 2; widows: 2; }}
-        .other-row {{ font-size: {res_fs}; margin-bottom: 1.8pt; }}
-        .other-k {{ font-style: italic; font-weight: bold; }}
-        .cover-page {{ font-size: 10.2pt; line-height: 1.44; }}
-        .cover-page p {{ margin: 0 0 9pt 0; orphans: 2; widows: 2; }}
+        .other-row {{
+          display: grid; grid-template-columns: 1.02in 1fr;
+          font-size: {res_fs}; margin-bottom: 2.6pt; line-height: 1.2;
+        }}
+        .other-k {{ font-style: italic; }}
+        .other-v {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+        .cover-page {{
+          font-size: {res_fs if resume_pages == 2 else "10.3pt"};
+          line-height: 1.48;
+        }}
+        .cover-page p {{ margin: 0 0 10.5pt 0; orphans: 2; widows: 2; }}
       </style>
     </head>
     <body>
@@ -371,12 +392,9 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
 
 
 def generate_tailored_packet(
-    job_title: str,
-    company: str,
     job_desc: str,
     followup_answers: dict,
     resume_pages: int = 1,
-    tone: str = "Executive & Direct",
     extra_instruction: str = "",
 ) -> tuple[bytes, str, dict]:
     proof_lines = "\n".join(
@@ -391,34 +409,38 @@ def generate_tailored_packet(
 
     prompt = f"""
     You are an executive ATS resume writer and cover letter strategist.
-    Tailor the candidate's existing resume and cover letter for:
-    - Role: {job_title or 'Target Role'}
-    - Company: {company or 'Target Company'}
-    - Cover Letter Tone: {tone}
-    - Job Description: {job_desc[:6000]}
-    - Follow-Up Answers (additional truthful proof/framing): {proof_lines}
+    Extract the exact `target_company` and `target_role` from the Job Description below,
+    then tailor the candidate's existing resume and cover letter to match.
+
+    JOB DESCRIPTION:
+    {job_desc[:6500]}
+
+    FOLLOW-UP ANSWERS (additional truthful proof/framing):
+    {proof_lines}
     {refine_block}
 
     SOURCE MATERIAL (ONLY TRUE FACTS ALLOWED):
     {get_candidate_context()[:17000]}
 
     RULES:
-    1. Keep REAL employers, dates, degrees, and locations. Do NOT put {company or 'the target company'} in experience.
-    2. MASTER SKILLS BANK SELECTION: Only pull tools/technologies from the Master Computer & Technical Skills Bank into the "Computer" row (or bullets) when they are relevant to the target job description or core to the role. Omit irrelevant tools.
-    3. Reframe wording, skills, and bullet emphasis so ATS keywords and role expectations align naturally.
-    4. Never fabricate metrics, degrees, or certifications.
-    5. Keep bullets/paragraphs balanced so lines don't end with 1-word orphans.
-    6. Do NOT include "Tailored Resume", "Tailored Cover Letter", or candidate contact/location lines inside cover_letter_paragraphs.
-    7. Include an `ats_audit` object evaluating the tailored output against the job description.
+    1. Keep REAL employers, dates, degrees, and locations. Do NOT put the target company in experience.
+    2. MASTER SKILLS BANK SELECTION: Only pull tools/technologies from the Master Computer & Technical Skills Bank into the "Computer" row (or bullets) when relevant to the job description. Omit irrelevant tools.
+    3. ONE-LINE OTHER INFORMATION: Keep `Skills` (dynamic per role, 5–6 concise items max), `Computer`, `Certifications`, `Languages`, and `Interests` short enough (<= 85 characters each) so every single row fits cleanly on ONE line.
+    4. HUMBLE PERSONAL COVER LETTER MOMENT: In the cover letter, include one authentic, humble sentence acknowledging a real gap from the posting (something the candidate truly lacks) and immediately explaining how they make up for it using proven strengths (e.g., "Though I lack direct experience with X, I make up for that by Y..."). Do not invent fake weaknesses or fake experience.
+    5. Reframe wording, skills, and bullet emphasis so ATS keywords align naturally without fabricating metrics or credentials.
+    6. Fill the 1-page resume generously (4 bullets for most recent role, 3 for second role, 2 for third role, concise balanced lines with no 1-word orphan trailing lines).
+    7. Do NOT include "Tailored Resume", "Tailored Cover Letter", or candidate contact/location lines inside `cover_letter_paragraphs`.
 
     Return ONLY valid JSON:
     {{
+      "target_company": "",
+      "target_role": "",
       "header": {{"name": "", "location": "", "linkedin": "", "email": "", "phone": ""}},
       "experience": [{{"company": "", "location": "", "role": "", "dates": "", "bullets": [""]}}],
       "education": [{{"school": "", "location": "", "degree": "", "dates": "", "details": [""]}}],
       "leadership": [{{"org": "", "location": "", "role": "", "dates": "", "bullets": [""]}}],
       "other_info": {{"Languages": "", "Skills": "", "Computer": "", "Certifications": "", "Interests": ""}},
-      "cover_letter_paragraphs": ["Hiring Team\\n{company or 'Hiring Team'}", "Dear Hiring Team,", "..."],
+      "cover_letter_paragraphs": ["Hiring Team\\nCompany Name", "Dear Hiring Team,", "..."],
       "ats_audit": {{
         "estimated_match_score": 88,
         "included_keywords": ["..."],
@@ -432,14 +454,11 @@ def generate_tailored_packet(
 
     candidate_name = (data.get("header") or {}).get("name") or "Candidate"
     clean_name = re.sub(r",\s*MBA$", "", candidate_name).strip() or "Candidate"
-    role_part = sanitize_filename_part(job_title or "Role")
-    company_part = sanitize_filename_part(company or "")
-    fname = (
-        f"{sanitize_filename_part(clean_name)}_{company_part}_{role_part}.pdf"
-        if company_part
-        else f"{sanitize_filename_part(clean_name)}_{role_part}.pdf"
-    )
-    return pdf_bytes, re.sub(r"_+", "_", fname), data
+    company_part = sanitize_filename_part(data.get("target_company") or "")
+    role_part = sanitize_filename_part(data.get("target_role") or "")
+    parts = [p for p in [sanitize_filename_part(clean_name), company_part, role_part] if p]
+    fname = "_".join(parts) + ".pdf" if parts else "Application_Packet.pdf"
+    return pdf_bytes, fname, data
 
 
 # --- Sidebar: Base Documents & PDF Length ---
@@ -485,20 +504,8 @@ tab_tailor, tab_profile, tab_qa = st.tabs([
 ])
 
 with tab_tailor:
-    col_a, col_b, col_c = st.columns([2, 2, 1.5])
-    with col_a:
-        job_title = st.text_input("Target Job Title", placeholder="e.g., Manager, Strategy & Operations")
-    with col_b:
-        company = st.text_input("Company", placeholder="e.g., BMO Financial Group")
-    with col_c:
-        tone = st.selectbox(
-            "Cover Letter Tone",
-            ["Executive & Direct", "Warm & Story-Driven", "Analytical & Metrics-First"],
-            index=0,
-        )
-
     job_url = st.text_input("Job Posting URL (optional)", placeholder="https://...")
-    job_desc = st.text_area("Job Description (paste here, or fetch from URL)", height=190)
+    job_desc = st.text_area("Job Description (paste here, or fetch from URL)", height=210)
 
     c_fetch, c_ask = st.columns([1, 2])
     with c_fetch:
@@ -522,7 +529,7 @@ with tab_tailor:
                 st.warning("Upload your resume or LinkedIn profile in the sidebar/profile tab first.")
             else:
                 with st.spinner("Checking ATS alignment and drafting targeted questions..."):
-                    analysis = generate_followup_questions(job_title, company, job_desc)
+                    analysis = generate_followup_questions(job_desc)
                     st.session_state.matched_keywords = analysis.get("matched_keywords") or []
                     st.session_state.followup_questions = analysis.get("questions") or []
                     st.session_state.followup_answers = {}
@@ -547,12 +554,9 @@ with tab_tailor:
         else:
             with st.spinner("Tailoring resume + cover letter and rendering PDF..."):
                 pdf_bytes, fname, data = generate_tailored_packet(
-                    job_title,
-                    company,
                     job_desc,
                     st.session_state.followup_answers,
                     resume_pages=resume_pages,
-                    tone=tone,
                 )
                 st.session_state.packet_pdf = pdf_bytes
                 st.session_state.packet_filename = fname
@@ -588,12 +592,9 @@ with tab_tailor:
             if st.button("Regenerate Packet"):
                 with st.spinner("Applying your feedback and re-rendering PDF..."):
                     pdf_bytes, fname, data = generate_tailored_packet(
-                        job_title,
-                        company,
                         job_desc,
                         st.session_state.followup_answers,
                         resume_pages=resume_pages,
-                        tone=tone,
                         extra_instruction=extra_note,
                     )
                     st.session_state.packet_pdf = pdf_bytes
