@@ -2,7 +2,6 @@ import html
 import io
 import json
 import re
-import urllib.parse
 import requests
 from bs4 import BeautifulSoup
 import streamlit as st
@@ -10,10 +9,9 @@ from pypdf import PdfReader
 from docx import Document
 from docx.oxml.ns import qn
 from google import genai
-from jobspy import scrape_jobs
 from weasyprint import HTML
 
-st.set_page_config(page_title="AI Job Scout & Application Studio", page_icon="🇨🇦", layout="wide")
+st.set_page_config(page_title="Application Studio", page_icon="📄", layout="wide")
 
 MODEL = "gemini-3.5-flash-lite"
 
@@ -39,48 +37,19 @@ DEEP_QUESTIONS = [
     ("q12", "What are 2–3 concrete outcomes you want to be able to brag about 12 months into your next role?"),
 ]
 
-DOMAIN_TIERS = {
-    "banking": [
-        (3, [
-            "rbc", "royal bank", "td ", "toronto-dominion", "bmo", "bank of montreal",
-            "scotiabank", "bank of nova scotia", "cibc", "national bank", "desjardins",
-            "tangerine", "simplii", "eq bank", "laurentian", "hsbc", "jpmorgan",
-            "jp morgan", "citibank", "citi", "bank of america", "capital one", "bank of canada",
-        ]),
-        (2, [
-            "wealth", "asset management", "brokerage", "questrade", "wealthsimple",
-            "fidelity", "manulife", "sun life", "intact", "aviva", "insurance",
-            "oliver wyman", "bcg", "bain", "mckinsey", "deloitte", "pwc", "ey", "kpmg",
-            "capco", "accenture", "financial services", "capital markets",
-        ]),
-        (1, [
-            "payments", "fintech", "interac", "mastercard", "visa", "stripe", "adyen",
-            "nuvei", "moneris", "lending", "credit", "treasury", "risk", "merchant",
-        ]),
-    ]
-}
-
-NEGATIVE_ROLE_TERMS = [
-    "tax", "audit", "accountant", "cpa", "labour relations", "labor relations",
-    "warehouse", "letter carrier", "forklift", "store manager", "retail associate",
-    "nursing", "pharmacist", "dental", "truck driver",
-]
-
 for key, default in [
-    ("jobs", []),
-    ("source_counts", {}),
-    ("last_query", ""),
-    ("applied_ids", set()),
-    ("gap_analysis", {}),
-    ("gap_answers", {}),
-    ("generated_pdfs", {}),
-    ("profile_answers", {}),
-    ("linkedin_text", ""),
     ("resume_text", ""),
     ("cover_text", ""),
-    ("custom_gap", None),
-    ("custom_gap_answers", {}),
-    ("custom_pdf", None),
+    ("linkedin_text", ""),
+    ("skills_bank", ""),
+    ("profile_answers", {}),
+    ("followup_questions", []),
+    ("followup_answers", {}),
+    ("matched_keywords", []),
+    ("packet_pdf", None),
+    ("packet_filename", "Application_Packet.pdf"),
+    ("packet_json", None),
+    ("ats_audit", None),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -162,6 +131,16 @@ def sanitize_filename_part(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()[:80] or "Role"
 
 
+def fetch_text_from_url(url: str) -> str:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    resp = requests.get(url, headers=headers, timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    for tag in soup(["script", "style", "nav", "footer", "header"]):
+        tag.decompose()
+    return " ".join(soup.get_text(separator="\n").split())[:9000]
+
+
 def get_candidate_context() -> str:
     qa_lines = [
         f"Q: {qtext}\nA: {(st.session_state.profile_answers.get(qid) or '').strip()}"
@@ -169,321 +148,81 @@ def get_candidate_context() -> str:
         if (st.session_state.profile_answers.get(qid) or "").strip()
     ]
     return (
-        f"=== BASE RESUME (ONLY TRUE PAST EMPLOYERS & DATES) ===\n{st.session_state.resume_text or 'Not uploaded.'}\n\n"
+        f"=== BASE RESUME (SOURCE OF TRUTH) ===\n{st.session_state.resume_text or 'Not uploaded.'}\n\n"
         f"=== BASE COVER LETTER ===\n{st.session_state.cover_text or 'Not uploaded.'}\n\n"
         f"=== LINKEDIN PROFILE ===\n{st.session_state.linkedin_text or 'Not uploaded.'}\n\n"
+        f"=== MASTER COMPUTER & TECHNICAL SKILLS BANK (USE ONLY IF RELEVANT TO THE JOB) ===\n"
+        f"{st.session_state.skills_bank.strip() or 'Not provided.'}\n\n"
         f"=== DEEP-DIVE Q&A BANK ===\n{chr(10).join(qa_lines) if qa_lines else 'None provided yet.'}"
     )
 
 
-def fetch_serpapi_google_jobs(query: str, location: str) -> list[dict]:
-    """Optional Google Jobs feed via SerpAPI (requires SERPAPI_KEY in Streamlit Secrets)."""
-    serp_key = st.secrets.get("SERPAPI_KEY", "")
-    if not serp_key:
-        return []
+def export_profile_bank() -> str:
+    payload = {
+        "skills_bank": st.session_state.skills_bank,
+        "profile_answers": st.session_state.profile_answers,
+    }
+    return json.dumps(payload, indent=2)
+
+
+def import_profile_bank(uploaded_file) -> bool:
     try:
-        resp = requests.get(
-            "https://serpapi.com/search.json",
-            params={
-                "engine": "google_jobs",
-                "q": f"{query} {location}",
-                "location": location,
-                "gl": "ca",
-                "hl": "en",
-                "api_key": serp_key,
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        rows = resp.json().get("jobs_results", [])
-        out = []
-        for i, r in enumerate(rows):
-            apply_opts = r.get("apply_options") or []
-            url = (apply_opts[0].get("link") if apply_opts else "") or r.get("share_link") or ""
-            ext = r.get("detected_extensions") or {}
-            out.append({
-                "id": f"gjobs_{i}_{abs(hash(url or r.get('title', '')))}",
-                "title": r.get("title", ""),
-                "company": r.get("company_name", ""),
-                "location": r.get("location", location),
-                "is_remote": "work from home" in str(ext.get("schedule_type", "")).lower()
-                or "remote" in str(r.get("location", "")).lower(),
-                "posted": ext.get("posted_at") or "Recent",
-                "salary_raw": ext.get("salary") or "",
-                "source": f"Google Jobs ({r.get('via') or 'Web'})",
-                "url": url,
-                "description": (r.get("description") or "")[:1800],
-            })
-        return out
-    except Exception:
-        return []
+        raw = uploaded_file.getvalue().decode("utf-8", errors="ignore")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if "skills_bank" in data and isinstance(data["skills_bank"], str):
+                st.session_state.skills_bank = data["skills_bank"]
+            if "profile_answers" in data and isinstance(data["profile_answers"], dict):
+                for qid, _ in DEEP_QUESTIONS:
+                    if qid in data["profile_answers"]:
+                        st.session_state.profile_answers[qid] = str(data["profile_answers"][qid])
+            return True
+    except Exception as e:
+        st.warning(f"Could not import profile bank: {e}")
+    return False
 
 
-def fetch_jsearch_jobs(query: str, location: str, date_filter: str) -> list[dict]:
-    """Optional JSearch feed via RapidAPI (requires RAPIDAPI_KEY in Streamlit Secrets)."""
-    rapid_key = st.secrets.get("RAPIDAPI_KEY", "")
-    if not rapid_key:
-        return []
-    date_map = {"Last 24 hours": "today", "Last week": "week", "Last month": "month", "Anytime": "all"}
-    try:
-        resp = requests.get(
-            "https://jsearch.p.rapidapi.com/search",
-            headers={"X-RapidAPI-Key": rapid_key, "X-RapidAPI-Host": "jsearch.p.rapidapi.com"},
-            params={
-                "query": f"{query} in {location}",
-                "page": "1",
-                "num_pages": "1",
-                "date_posted": date_map.get(date_filter, "week"),
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        rows = resp.json().get("data", [])
-        out = []
-        for r in rows:
-            min_s, max_s = r.get("job_min_salary"), r.get("job_max_salary")
-            sal = f"{min_s}-{max_s}" if (min_s and max_s) else ""
-            out.append({
-                "id": f"js_{r.get('job_id', '')}",
-                "title": r.get("job_title", ""),
-                "company": r.get("employer_name", ""),
-                "location": f"{r.get('job_city') or ''}, {r.get('job_state') or ''}".strip(", "),
-                "is_remote": bool(r.get("job_is_remote")),
-                "posted": (r.get("job_posted_at_datetime_utc") or "")[:10] or "Recent",
-                "salary_raw": sal,
-                "source": r.get("job_publisher") or "JSearch",
-                "url": r.get("job_apply_link") or "",
-                "description": (r.get("job_description") or "")[:1800],
-            })
-        return out
-    except Exception:
-        return []
-
-
-def run_multi_query_scout(
-    seniorities_raw: str,
-    role_focus: str,
-    industry: str,
-    location: str,
-    hours_old,
-    remote_mode: str,
-    date_filter: str,
-) -> tuple[list[dict], dict]:
-    seniorities = [s.strip() for s in seniorities_raw.split(",") if s.strip()] or ["Manager"]
-    focus = (role_focus or "Strategy & Operations").strip()
-    ind = (industry or "").strip()
-
-    queries = [f"{s} {focus}" for s in seniorities[:3]]
-    if "bank" in ind.lower():
-        queries.extend([
-            f"{seniorities[0]} Strategy Bank",
-            f"{seniorities[0]} Transformation Financial Services",
-            f"{seniorities[0]} Payments Operations",
-        ])
-    elif ind:
-        queries.append(f"{seniorities[0]} {focus} {ind}")
-
-    seen_keys = set()
-    pool = []
-    counts = {"google_jobs": 0, "jsearch": 0, "indeed": 0}
-
-    def _add(items: list[dict], bucket: str):
-        added = 0
-        for j in items:
-            url = (j.get("url") or "").split("?")[0].strip().lower()
-            key = url or f"{(j.get('title') or '').lower()}|{(j.get('company') or '').lower()}"
-            if key and key not in seen_keys:
-                seen_keys.add(key)
-                pool.append(j)
-                added += 1
-        counts[bucket] += added
-
-    for q in queries[:2]:
-        _add(fetch_serpapi_google_jobs(f"{q} {ind}".strip(), location), "google_jobs")
-        _add(fetch_jsearch_jobs(f"{q} {ind}".strip(), location, date_filter), "jsearch")
-
-    for q in list(dict.fromkeys(queries)):
-        kw = {
-            "site_name": ["indeed"],
-            "search_term": q,
-            "location": location,
-            "results_wanted": 15,
-            "country_indeed": "Canada",
-        }
-        if remote_mode == "Remote only":
-            kw["is_remote"] = True
-        if hours_old is not None:
-            kw["hours_old"] = hours_old
-        try:
-            df = scrape_jobs(**kw)
-        except Exception:
-            df = None
-        if df is None or df.empty:
-            continue
-        batch = []
-        for idx, row in df.iterrows():
-            is_rem = (
-                bool(row.get("is_remote"))
-                if str(row.get("is_remote", "")).lower() not in ("nan", "none", "")
-                else False
-            )
-            if remote_mode == "On-site / Hybrid only" and is_rem:
-                continue
-            raw_date = str(row.get("date_posted", "")).strip()
-            posted = (
-                raw_date[:10]
-                if raw_date and raw_date.lower() not in ("nan", "none", "nat")
-                else "Recent"
-            )
-            min_a, max_a = row.get("min_amount"), row.get("max_amount")
-            sal = (
-                f"${float(min_a):,.0f} - ${float(max_a):,.0f}"
-                if (min_a and max_a and str(min_a) != "nan" and str(max_a) != "nan")
-                else ""
-            )
-            batch.append({
-                "id": f"ind_{len(pool)}_{idx}",
-                "title": str(row.get("title", "")),
-                "company": str(row.get("company", "")),
-                "location": str(row.get("location", location)),
-                "is_remote": is_rem,
-                "posted": posted,
-                "salary_raw": sal,
-                "source": "Indeed",
-                "url": str(row.get("job_url", "")),
-                "description": str(row.get("description", ""))[:1800],
-            })
-        _add(batch, "indeed")
-
-    return pool, counts
-
-
-def _parse_salary_band(band_str: str) -> tuple[float | None, float | None]:
-    nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]{3,}", band_str or "")]
-    if not nums:
-        return None, None
-    if len(nums) == 1:
-        return nums[0], nums[0]
-    return min(nums), max(nums)
-
-
-def _domain_tier(job: dict, industry: str) -> int:
-    ind_l = (industry or "").lower()
-    if "bank" not in ind_l and "financ" not in ind_l:
-        return 2
-    blob = f"{job.get('company', '')} {job.get('title', '')} {job.get('description', '')}".lower()
-    for tier_score, terms in DOMAIN_TIERS["banking"]:
-        if any(t in blob for t in terms):
-            return tier_score
-    return 0
-
-
-def score_and_rank_jobs(
-    pool: list[dict],
-    seniorities_raw: str,
-    role_focus: str,
-    industry: str,
-    salary_band: str,
-    max_results: int,
-) -> tuple[list[dict], list[dict]]:
-    """
-    Deterministic cascade:
-    Title/Seniority > Role Keywords (title 3x, desc 1x) > Domain Tier (Banking -> Adjacent -> Payments) > Salary Band.
-    Returns (primary_matches, near_matches).
-    """
-    seniorities = [s.strip().lower() for s in seniorities_raw.split(",") if s.strip()]
-    focus_terms = [t.strip().lower() for t in re.split(r"[,/&]+", role_focus or "") if t.strip()]
-    sal_min, sal_max = _parse_salary_band(salary_band)
-
-    scored = []
-    for j in pool:
-        title_l = (j.get("title") or "").lower()
-        desc_l = (j.get("description") or "").lower()
-        blob_l = f"{title_l} {desc_l}"
-
-        neg_hit = any(term in blob_l for term in NEGATIVE_ROLE_TERMS)
-        sen_hit = any(s in title_l for s in seniorities) if seniorities else True
-        title_kw_hits = sum(1 for k in focus_terms if k in title_l)
-        desc_kw_hits = sum(1 for k in focus_terms if k in desc_l)
-        tier = _domain_tier(j, industry)
-
-        sal_bonus = 0.0
-        job_nums = [float(n.replace(",", "")) for n in re.findall(r"\d{2,3}[,.]?\d{0,3}", j.get("salary_raw") or "")]
-        if sal_min and job_nums:
-            avg_j = sum(job_nums) / len(job_nums)
-            if avg_j < 1000:
-                avg_j *= 1000
-            if (sal_min * 0.8) <= avg_j <= ((sal_max or sal_min) * 1.35):
-                sal_bonus = 8.0
-
-        score = (
-            (35.0 if sen_hit else 0.0)
-            + (title_kw_hits * 18.0)
-            + (desc_kw_hits * 5.0)
-            + (tier * 12.0)
-            + sal_bonus
-            - (45.0 if neg_hit else 0.0)
-        )
-        reasons = []
-        if sen_hit:
-            reasons.append("Title seniority match")
-        if title_kw_hits:
-            reasons.append("Role in title")
-        elif desc_kw_hits:
-            reasons.append("Role in description")
-        if "bank" in (industry or "").lower():
-            tier_lbl = {3: "Core bank", 2: "Wealth/Ins./Consult.", 1: "Payments/Fintech"}.get(tier, "Broader")
-            reasons.append(tier_lbl)
-        item = dict(j)
-        item["score"] = score
-        item["tier"] = tier
-        item["neg_hit"] = neg_hit
-        item["match_reason"] = " • ".join(reasons) if reasons else "Expanded match"
-        scored.append(item)
-
-    scored.sort(key=lambda x: x["score"], reverse=True)
-
-    # Tiered expansion if banking pool is sparse
-    primary = [x for x in scored if not x["neg_hit"] and (x["tier"] >= 2 or (x["tier"] >= 1 and (x["title_kw_hits"] if "title_kw_hits" in x else True)))]
-    if "bank" in (industry or "").lower():
-        for min_tier in (3, 2, 1, 0):
-            cand = [x for x in scored if not x["neg_hit"] and x["tier"] >= min_tier and x["score"] >= 25]
-            if len(cand) >= min(5, max_results):
-                primary = cand
-                break
-        if not primary:
-            primary = [x for x in scored if not x["neg_hit"]][:max_results]
-
-    primary_ids = {x["id"] for x in primary[:max_results]}
-    near = [x for x in scored if x["id"] not in primary_ids][: min(5, max_results)]
-    return primary[:max_results], near
-
-
-def run_skill_gap_check(job_title: str, company: str, job_desc: str) -> dict:
-    prompt = f"""
-    Compare this job posting against the candidate's profile.
-    TARGET ROLE: {job_title} at {company}
-    JOB DESCRIPTION: {job_desc[:5000]}
-    CANDIDATE CONTEXT: {get_candidate_context()[:14000]}
-
-    Return ONLY valid JSON:
-    {{
-      "matched": ["proven skill 1", "proven skill 2"],
-      "gaps": [{{"skill": "Missing/under-evidenced skill", "prompt": "Where have you used this?"}}]
-    }}
-    Limit gaps to 3-6 items.
-    """
-    resp = client.models.generate_content(model=MODEL, contents=prompt)
-    cleaned = (resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
+def _parse_json_response(raw: str) -> dict:
+    cleaned = (raw or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
     return json.loads(cleaned)
 
 
+def generate_followup_questions(job_title: str, company: str, job_desc: str) -> dict:
+    prompt = f"""
+    You are an executive resume strategist and ATS specialist.
+    Analyze the target job against the candidate's resume, LinkedIn profile, master computer/technical skills bank, and Q&A bank.
+    Identify:
+    1. Core ATS keywords/themes already supported (including matching tools from the Master Skills Bank).
+    2. 4–6 fast, high-leverage follow-up questions to extract real, truthful proof or framing
+       for missing/under-emphasized requirements so the candidate can be positioned as a top fit.
+
+    TARGET ROLE: {job_title or 'Not specified'} at {company or 'Not specified'}
+    JOB DESCRIPTION:
+    {job_desc[:6000]}
+
+    CANDIDATE CONTEXT:
+    {get_candidate_context()[:16000]}
+
+    Return ONLY valid JSON:
+    {{
+      "matched_keywords": ["..."],
+      "questions": [
+        {{"id": "f1", "skill": "Short ATS topic", "question": "Concise 1-sentence question"}}
+      ]
+    }}
+    """
+    resp = client.models.generate_content(model=MODEL, contents=prompt)
+    return _parse_json_response(resp.text or "{}")
+
+
 def _header_html(hdr: dict) -> str:
-    name = html.escape(hdr.get("name") or "Michael Armes, MBA")
-    loc = html.escape(hdr.get("location") or "Toronto, ON")
-    li = html.escape(hdr.get("linkedin") or "linkedin.com/in/michael-armes")
-    email = html.escape(hdr.get("email") or "michael.a.armes@gmail.com")
-    phone = html.escape(hdr.get("phone") or "416.877.8582")
+    name = html.escape(hdr.get("name") or "Candidate")
+    loc = html.escape(hdr.get("location") or "")
+    li = html.escape(hdr.get("linkedin") or "")
+    email = html.escape(hdr.get("email") or "")
+    phone = html.escape(hdr.get("phone") or "")
     right_lines = "<br>".join(x for x in [loc, li] if x)
     contact_line = "  |  ".join(x for x in [email, phone] if x)
     return f"""
@@ -631,26 +370,46 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
     return HTML(string=html_doc).write_pdf()
 
 
-def generate_application_packet(
-    job_title: str, company: str, job_desc: str, extra_skill_proof: dict, resume_pages: int = 1
-) -> tuple[bytes, str]:
-    proof_lines = "\n".join(f"- {k}: {v}" for k, v in extra_skill_proof.items() if v and v.strip()) or "None added."
-    prompt = f"""
-    You are an executive Canadian career writer and ATS strategist.
-    TARGET APPLICATION (do NOT treat {company} as a past employer):
-    - Role: {job_title} at {company}
-    - Job Description: {job_desc[:5000]}
-    - Confirmed Gap Proof: {proof_lines}
+def generate_tailored_packet(
+    job_title: str,
+    company: str,
+    job_desc: str,
+    followup_answers: dict,
+    resume_pages: int = 1,
+    tone: str = "Executive & Direct",
+    extra_instruction: str = "",
+) -> tuple[bytes, str, dict]:
+    proof_lines = "\n".join(
+        f"- {k}: {v.strip()}" for k, v in (followup_answers or {}).items() if v and v.strip()
+    ) or "None added."
 
-    CANDIDATE SOURCES (ONLY TRUE FACTS ALLOWED):
-    {get_candidate_context()[:15000]}
+    refine_block = (
+        f"\nUSER REFINEMENT INSTRUCTION:\n{extra_instruction.strip()}\n"
+        if extra_instruction and extra_instruction.strip()
+        else ""
+    )
+
+    prompt = f"""
+    You are an executive ATS resume writer and cover letter strategist.
+    Tailor the candidate's existing resume and cover letter for:
+    - Role: {job_title or 'Target Role'}
+    - Company: {company or 'Target Company'}
+    - Cover Letter Tone: {tone}
+    - Job Description: {job_desc[:6000]}
+    - Follow-Up Answers (additional truthful proof/framing): {proof_lines}
+    {refine_block}
+
+    SOURCE MATERIAL (ONLY TRUE FACTS ALLOWED):
+    {get_candidate_context()[:17000]}
 
     RULES:
-    1. Retain the candidate's REAL past employers, roles, locations, dates, education, and leadership history.
-    2. Rewrite bullets with ATS keywords for {job_title}; never fabricate credentials or metrics.
-    3. Write balanced bullets and paragraphs so lines fill nicely down the page without 1-word orphan trailing lines.
-    4. Do NOT include "Tailored Resume", "Tailored Cover Letter", or "Tailored for:" labels.
-    5. Do NOT repeat the candidate's location/LinkedIn inside cover_letter_paragraphs.
+    1. Keep REAL employers, dates, degrees, and locations. Do NOT put {company or 'the target company'} in experience.
+    2. MASTER SKILLS BANK SELECTION: Only pull tools/technologies from the Master Computer & Technical Skills Bank into the "Computer" row (or bullets) when they are relevant to the target job description or core to the role. Omit irrelevant tools.
+    3. Reframe wording, skills, and bullet emphasis so ATS keywords and role expectations align naturally.
+    4. Never fabricate metrics, degrees, or certifications.
+    5. Keep bullets/paragraphs balanced so lines don't end with 1-word orphans.
+    6. Do NOT include "Tailored Resume", "Tailored Cover Letter", or candidate contact/location lines inside cover_letter_paragraphs.
+    7. Include an `ats_audit` object evaluating the tailored output against the job description.
 
     Return ONLY valid JSON:
     {{
@@ -659,76 +418,55 @@ def generate_application_packet(
       "education": [{{"school": "", "location": "", "degree": "", "dates": "", "details": [""]}}],
       "leadership": [{{"org": "", "location": "", "role": "", "dates": "", "bullets": [""]}}],
       "other_info": {{"Languages": "", "Skills": "", "Computer": "", "Certifications": "", "Interests": ""}},
-      "cover_letter_paragraphs": ["Hiring Team\\n{company}", "Dear Hiring Team,", "..."]
+      "cover_letter_paragraphs": ["Hiring Team\\n{company or 'Hiring Team'}", "Dear Hiring Team,", "..."],
+      "ats_audit": {{
+        "estimated_match_score": 88,
+        "included_keywords": ["..."],
+        "remaining_gaps": ["..."]
+      }}
     }}
     """
     resp = client.models.generate_content(model=MODEL, contents=prompt)
-    cleaned = (resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
-    data = json.loads(cleaned)
+    data = _parse_json_response(resp.text or "{}")
     pdf_bytes = build_packet_pdf(data, resume_pages=resume_pages)
-    candidate_name = (data.get("header") or {}).get("name") or "Michael Armes"
-    clean_name = re.sub(r",\s*MBA$", "", candidate_name).strip() or "Michael Armes"
-    return pdf_bytes, f"{sanitize_filename_part(clean_name)}_{sanitize_filename_part(job_title)}.pdf"
+
+    candidate_name = (data.get("header") or {}).get("name") or "Candidate"
+    clean_name = re.sub(r",\s*MBA$", "", candidate_name).strip() or "Candidate"
+    role_part = sanitize_filename_part(job_title or "Role")
+    company_part = sanitize_filename_part(company or "")
+    fname = (
+        f"{sanitize_filename_part(clean_name)}_{company_part}_{role_part}.pdf"
+        if company_part
+        else f"{sanitize_filename_part(clean_name)}_{role_part}.pdf"
+    )
+    return pdf_bytes, re.sub(r"_+", "_", fname), data
 
 
-def fetch_text_from_url(url: str) -> str:
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    resp = requests.get(url, headers=headers, timeout=15)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-    for tag in soup(["script", "style", "nav", "footer", "header"]):
-        tag.decompose()
-    return " ".join(soup.get_text(separator="\n").split())[:8000]
-
-
-# --- Sidebar ---
+# --- Sidebar: Base Documents & PDF Length ---
 with st.sidebar:
-    st.header("1. Search Filters (Canada)")
-    seniorities_raw = st.text_input(
-        "Title / Seniority (comma-separated)",
-        value="Manager, Senior Manager",
-        placeholder="e.g., Manager, Senior Manager, Director, Analyst",
-    )
-    role_focus = st.text_input(
-        "Role / Function",
-        value="Strategy & Operations",
-        placeholder="e.g., Strategy & Operations, Transformation",
-    )
-    industry = st.text_input(
-        "Industry / Domain",
-        value="Banking",
-        placeholder="e.g., Banking, Tech, Healthcare",
-    )
+    st.header("Base Documents")
+    doc_mode = st.radio("Upload Format", ["Combined .docx", "Separate Files"], index=0)
 
-    location_options = ["Canada", "Toronto, ON", "Markham, ON", "Vancouver, BC", "Montreal, QC", "Calgary, AB", "Ottawa, ON", "Custom..."]
-    loc_choice = st.selectbox("Location", location_options, index=1)
-    location_input = st.text_input("Custom Location", value="Toronto, ON") if loc_choice == "Custom..." else loc_choice
+    if doc_mode == "Combined .docx":
+        combined_doc = st.file_uploader("Resume + Cover Letter (.docx)", type=["docx"])
+        if combined_doc:
+            r_txt, c_txt = extract_combined_docx(combined_doc)
+            if not r_txt and c_txt:
+                r_txt = c_txt
+            st.session_state.resume_text = r_txt
+            st.session_state.cover_text = c_txt
+    else:
+        res_file = st.file_uploader("Resume (.docx, .pdf, .txt)", type=["docx", "pdf", "txt"])
+        cov_file = st.file_uploader("Base Cover Letter (optional)", type=["docx", "pdf", "txt"])
+        if res_file:
+            st.session_state.resume_text = extract_file_text(res_file)
+        if cov_file:
+            st.session_state.cover_text = extract_file_text(cov_file)
 
-    remote_mode = st.selectbox("Workplace Type", ["Any", "Remote only", "On-site / Hybrid only"], index=0)
-    salary_range = st.text_input("Target Salary Band (soft)", placeholder="e.g., 130000-150000")
-
-    c1, c2 = st.columns(2)
-    with c1:
-        max_results = st.selectbox("Jobs", [5, 10, 15, 20, 25, 40], index=2)
-    with c2:
-        date_filter = st.selectbox("Posted", ["Anytime", "Last 24 hours", "Last week", "Last month"], index=2)
-
-    HOURS_MAP = {"Last 24 hours": 24, "Last week": 168, "Last month": 720, "Anytime": None}
-    hours_old = HOURS_MAP[date_filter]
-    find_btn = st.button("Find My Jobs", type="primary", use_container_width=True)
-
-    st.divider()
-    st.header("2. Base Documents")
-    combined_doc = st.file_uploader("Combined Resume + Cover Letter (.docx)", type=["docx"])
-    if combined_doc:
-        r_txt, c_txt = extract_combined_docx(combined_doc)
-        if not r_txt and c_txt:
-            r_txt = c_txt
-        st.session_state.resume_text = r_txt
-        st.session_state.cover_text = c_txt
     with st.expander("Verify / Edit Extracted Text", expanded=False):
-        st.session_state.resume_text = st.text_area("Resume Text", value=st.session_state.resume_text, height=130)
+        st.session_state.resume_text = st.text_area("Resume Text", value=st.session_state.resume_text, height=140)
         st.session_state.cover_text = st.text_area("Cover Letter Text", value=st.session_state.cover_text, height=90)
+
     resume_pages = st.radio(
         "Resume Length in PDF",
         [1, 2],
@@ -736,126 +474,190 @@ with st.sidebar:
         index=0,
     )
 
-# --- Tabs ---
-st.title("AI Job Scout & Application Studio")
-tab_scout, tab_profile, tab_custom, tab_qa = st.tabs([
-    "🔍 Job Scout & PDF Builder",
-    "🧠 Profile, LinkedIn & Q&A",
-    "🔗 Custom Job Link / Text",
-    "💬 Application Q&A",
+# --- Main Workspace ---
+st.title("Application Studio")
+st.caption("Paste any job link or description, answer quick follow-up questions, and export an ATS-aligned PDF packet.")
+
+tab_tailor, tab_profile, tab_qa = st.tabs([
+    "✍️ Tailor & Export PDF",
+    "🧠 Skills, LinkedIn & Q&A Bank",
+    "💬 Portal Question Drafter",
 ])
 
-with tab_scout:
-    if find_btn:
-        with st.spinner("Running Google Jobs (if configured), JSearch (if configured) & multi-query Indeed fan-out..."):
-            pool, counts = run_multi_query_scout(
-                seniorities_raw, role_focus, industry, location_input, hours_old, remote_mode, date_filter
+with tab_tailor:
+    col_a, col_b, col_c = st.columns([2, 2, 1.5])
+    with col_a:
+        job_title = st.text_input("Target Job Title", placeholder="e.g., Manager, Strategy & Operations")
+    with col_b:
+        company = st.text_input("Company", placeholder="e.g., BMO Financial Group")
+    with col_c:
+        tone = st.selectbox(
+            "Cover Letter Tone",
+            ["Executive & Direct", "Warm & Story-Driven", "Analytical & Metrics-First"],
+            index=0,
+        )
+
+    job_url = st.text_input("Job Posting URL (optional)", placeholder="https://...")
+    job_desc = st.text_area("Job Description (paste here, or fetch from URL)", height=190)
+
+    c_fetch, c_ask = st.columns([1, 2])
+    with c_fetch:
+        if st.button("Fetch Text from URL", use_container_width=True) and job_url.strip():
+            with st.spinner("Fetching posting..."):
+                try:
+                    job_desc = fetch_text_from_url(job_url.strip())
+                    st.session_state["_fetched_jd"] = job_desc
+                    st.rerun()
+                except Exception as e:
+                    st.warning(f"Could not fetch URL ({e}). Paste the job text directly.")
+
+    if st.session_state.get("_fetched_jd") and not job_desc:
+        job_desc = st.session_state["_fetched_jd"]
+
+    with c_ask:
+        if st.button("1) Analyze Fit & Ask Follow-Up Questions", type="primary", use_container_width=True):
+            if not job_desc.strip():
+                st.warning("Paste a job description or fetch one from a URL first.")
+            elif not (st.session_state.resume_text or st.session_state.linkedin_text):
+                st.warning("Upload your resume or LinkedIn profile in the sidebar/profile tab first.")
+            else:
+                with st.spinner("Checking ATS alignment and drafting targeted questions..."):
+                    analysis = generate_followup_questions(job_title, company, job_desc)
+                    st.session_state.matched_keywords = analysis.get("matched_keywords") or []
+                    st.session_state.followup_questions = analysis.get("questions") or []
+                    st.session_state.followup_answers = {}
+
+    if st.session_state.matched_keywords:
+        st.success("Strong ATS alignment already found: " + ", ".join(st.session_state.matched_keywords))
+
+    if st.session_state.followup_questions:
+        st.subheader("2) Quick Follow-Up Questions (Optional Proof)")
+        for q in st.session_state.followup_questions:
+            qid = q.get("id") or q.get("skill")
+            label = f"**{q.get('skill', 'Alignment')}** — {q.get('question', '')}"
+            st.session_state.followup_answers[qid] = st.text_input(
+                label,
+                value=st.session_state.followup_answers.get(qid, ""),
+                key=f"fq_{qid}",
             )
-            primary, near = score_and_rank_jobs(
-                pool, seniorities_raw, role_focus, industry, salary_range, max_results
+
+    if st.button("3) Generate Customized PDF Packet", type="primary"):
+        if not job_desc.strip():
+            st.warning("Add a job description first.")
+        else:
+            with st.spinner("Tailoring resume + cover letter and rendering PDF..."):
+                pdf_bytes, fname, data = generate_tailored_packet(
+                    job_title,
+                    company,
+                    job_desc,
+                    st.session_state.followup_answers,
+                    resume_pages=resume_pages,
+                    tone=tone,
+                )
+                st.session_state.packet_pdf = pdf_bytes
+                st.session_state.packet_filename = fname
+                st.session_state.packet_json = data
+                st.session_state.ats_audit = data.get("ats_audit")
+
+    if st.session_state.packet_pdf:
+        audit = st.session_state.ats_audit or {}
+        if audit:
+            score = audit.get("estimated_match_score", "—")
+            inc = ", ".join(audit.get("included_keywords") or []) or "—"
+            gaps = ", ".join(audit.get("remaining_gaps") or []) or "None flagged"
+            m1, m2 = st.columns([1, 3])
+            with m1:
+                st.metric("Est. ATS Match", f"{score}%" if isinstance(score, (int, float)) else score)
+            with m2:
+                st.caption(f"**Included keywords:** {inc}")
+                st.caption(f"**Remaining honest gaps:** {gaps}")
+
+        st.download_button(
+            f"⬇️ Download {st.session_state.packet_filename}",
+            st.session_state.packet_pdf,
+            file_name=st.session_state.packet_filename,
+            mime="application/pdf",
+            type="primary",
+        )
+
+        with st.expander("4) Polish / Regenerate with Custom Feedback", expanded=False):
+            extra_note = st.text_input(
+                "Tweak instruction",
+                placeholder="e.g., Emphasize SQL & Looker dashboards more, tighten cover letter opening",
             )
-            st.session_state.jobs = primary
-            st.session_state.near_jobs = near
-            st.session_state.source_counts = counts
-            st.session_state.last_query = f"{seniorities_raw} {role_focus} {industry}".strip()
-            st.rerun()
+            if st.button("Regenerate Packet"):
+                with st.spinner("Applying your feedback and re-rendering PDF..."):
+                    pdf_bytes, fname, data = generate_tailored_packet(
+                        job_title,
+                        company,
+                        job_desc,
+                        st.session_state.followup_answers,
+                        resume_pages=resume_pages,
+                        tone=tone,
+                        extra_instruction=extra_note,
+                    )
+                    st.session_state.packet_pdf = pdf_bytes
+                    st.session_state.packet_filename = fname
+                    st.session_state.packet_json = data
+                    st.session_state.ats_audit = data.get("ats_audit")
+                    st.rerun()
 
-    q_gjobs = urllib.parse.quote(f"{seniorities_raw} {role_focus} {industry} {location_input}".strip())
-    q_li = urllib.parse.quote(f"{seniorities_raw} {role_focus}".strip())
-    loc_li = urllib.parse.quote(location_input)
-    sc = st.session_state.source_counts
-    counts_txt = (
-        f"Feeds: Google Jobs ({sc.get('google_jobs', 0)}), JSearch ({sc.get('jsearch', 0)}), Indeed ({sc.get('indeed', 0)}). "
-        if sc else ""
-    )
-    st.caption(
-        f"{counts_txt}"
-        f"[Open Google Jobs (udm=jobs)](https://www.google.com/search?udm=jobs&q={q_gjobs}) • "
-        f"[Open LinkedIn Jobs](https://www.linkedin.com/jobs/search/?keywords={q_li}&location={loc_li})"
-    )
-
-    for job in st.session_state.jobs:
-        jid = job["id"]
-        with st.container(border=True):
-            c1, c2 = st.columns([3.5, 1.5])
-            with c1:
-                st.markdown(f"### {job['title']}")
-                sal_disp = f" • 💰 {job['salary_raw']}" if job.get("salary_raw") else ""
-                st.caption(f"**{job['company']}** • 📍 {job['location']} • 📅 {job['posted']}{sal_disp} • 🌐 {job['source']}")
-                if job.get("match_reason"):
-                    st.write(job["match_reason"])
-            with c2:
-                if job.get("url"):
-                    st.link_button("Open Posting", job["url"], use_container_width=True)
-                if st.button("1) Check Skill Gaps", key=f"gap_{jid}", use_container_width=True):
-                    st.session_state.gap_analysis[jid] = run_skill_gap_check(job["title"], job["company"], job["description"])
-
-            if jid in st.session_state.gap_analysis:
-                ga = st.session_state.gap_analysis[jid]
-                with st.expander("Skill-Gap Check", expanded=True):
-                    if ga.get("matched"):
-                        st.success("Matched: " + ", ".join(ga["matched"]))
-                    ans_map = st.session_state.gap_answers.setdefault(jid, {})
-                    for i, g in enumerate(ga.get("gaps", [])):
-                        sk = g.get("skill", f"Skill {i+1}")
-                        ans_map[sk] = st.text_input(f"{sk}: {g.get('prompt', '')}", value=ans_map.get(sk, ""), key=f"ga_{jid}_{i}")
-                    if st.button("2) Generate PDF Packet", key=f"gen_{jid}", type="primary"):
-                        with st.spinner("Rendering PDF..."):
-                            pdf_bytes, fname = generate_application_packet(
-                                job["title"], job["company"], job["description"], ans_map, resume_pages=resume_pages
-                            )
-                            st.session_state.generated_pdfs[jid] = (pdf_bytes, fname)
-
-            if jid in st.session_state.generated_pdfs:
-                pdf_bytes, fname = st.session_state.generated_pdfs[jid]
-                st.download_button(f"⬇️ Download {fname}", pdf_bytes, file_name=fname, mime="application/pdf", key=f"dl_{jid}")
-
-    near_jobs = st.session_state.get("near_jobs") or []
-    if near_jobs:
-        with st.expander("Near Matches (Expanded Domain / Verify Fit)", expanded=False):
-            for job in near_jobs:
-                st.markdown(f"**{job['title']}** — {job['company']} ({job['location']}) • *{job['match_reason']}*")
-                if job.get("url"):
-                    st.link_button("Open Posting", job["url"], key=f"near_{job['id']}")
+        with st.expander("Preview Structured Output", expanded=False):
+            st.json(st.session_state.packet_json)
 
 with tab_profile:
-    li_file = st.file_uploader("Upload LinkedIn Profile PDF or TXT", type=["pdf", "txt"])
+    st.subheader("Save / Restore Your Profile Bank")
+    c_imp, c_exp = st.columns([2, 1])
+    with c_imp:
+        imported = st.file_uploader("Import Saved Q&A + Skills (.txt / .json)", type=["txt", "json"])
+        if imported and st.button("Restore Imported Answers"):
+            if import_profile_bank(imported):
+                st.success("Profile bank restored!")
+                st.rerun()
+    with c_exp:
+        st.download_button(
+            "⬇️ Export Q&A + Skills (.txt)",
+            export_profile_bank(),
+            file_name="profile_bank.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
+
+    st.divider()
+    st.subheader("Master Computer & Technical Skills Bank")
+    st.caption(
+        "List every tool, language, or platform you actually know (comma-separated). "
+        "The generator will ONLY pull the ones relevant to the job you are applying for."
+    )
+    st.session_state.skills_bank = st.text_area(
+        "All Computer & Technical Skills",
+        value=st.session_state.skills_bank,
+        placeholder="e.g., SQL, Python, Looker, Microsoft Project, Power BI, Tableau, Excel, PowerPoint, Access, Jira, Salesforce",
+        height=95,
+    )
+
+    st.divider()
+    li_file = st.file_uploader("Upload LinkedIn Profile (PDF, DOCX, or TXT)", type=["pdf", "docx", "txt"])
     if li_file:
         st.session_state.linkedin_text = extract_file_text(li_file)
-    for qid, qtext in DEEP_QUESTIONS:
-        st.session_state.profile_answers[qid] = st.text_area(qtext, value=st.session_state.profile_answers.get(qid, ""), key=f"qa_{qid}", height=75)
+        st.caption(f"Loaded {len(st.session_state.linkedin_text)} characters from LinkedIn.")
 
-with tab_custom:
-    c_title = st.text_input("Job Title", key="ct")
-    c_company = st.text_input("Company", key="cc")
-    c_url = st.text_input("Job URL (optional)", key="cu")
-    c_raw = st.text_area("Raw Job Description", key="cr", height=180)
-    if st.button("1) Check Skill Gaps", key="cgap"):
-        txt = c_raw.strip() or (fetch_text_from_url(c_url.strip()) if c_url.strip() else "")
-        if txt:
-            st.session_state.custom_gap = run_skill_gap_check(c_title or "Role", c_company or "Company", txt)
-    if st.session_state.custom_gap:
-        for i, g in enumerate(st.session_state.custom_gap.get("gaps", [])):
-            sk = g.get("skill", f"Skill {i+1}")
-            st.session_state.custom_gap_answers[sk] = st.text_input(f"{sk}: {g.get('prompt', '')}", key=f"cga_{i}")
-    if st.button("2) Generate PDF Packet", key="cgen", type="primary"):
-        txt = c_raw.strip() or (fetch_text_from_url(c_url.strip()) if c_url.strip() else "")
-        if txt:
-            pdf_bytes, fname = generate_application_packet(
-                c_title or "Role", c_company or "Company", txt, st.session_state.custom_gap_answers, resume_pages=resume_pages
-            )
-            st.session_state.custom_pdf = (pdf_bytes, fname)
-    if st.session_state.custom_pdf:
-        pdf_bytes, fname = st.session_state.custom_pdf
-        st.download_button(f"⬇️ Download {fname}", pdf_bytes, file_name=fname, mime="application/pdf")
+    st.subheader("Deep-Dive Q&A Bank")
+    for qid, qtext in DEEP_QUESTIONS:
+        st.session_state.profile_answers[qid] = st.text_area(
+            qtext,
+            value=st.session_state.profile_answers.get(qid, ""),
+            key=f"qa_{qid}",
+            height=75,
+        )
 
 with tab_qa:
-    app_q = st.text_area("Employer Application Question", height=100)
-    if st.button("Draft Answer", type="primary") and app_q.strip():
+    app_q = st.text_area("Employer Application Question", height=110)
+    if st.button("Draft Grounded Answer", type="primary") and app_q.strip():
         prompt = (
-            f"Answer this job application question using ONLY truthful facts below. "
-            f"If insufficient info exists, start with '### Not Enough Info Yet' and list what is missing.\n\n"
-            f"QUESTION: {app_q}\n\nCONTEXT:\n{get_candidate_context()[:14000]}"
+            "Answer this application question using ONLY truthful facts from the context below. "
+            "If insufficient info exists, start with '### Not Enough Info Yet' and list what is missing.\n\n"
+            f"QUESTION: {app_q}\n\nCONTEXT:\n{get_candidate_context()[:16000]}"
         )
         resp = client.models.generate_content(model=MODEL, contents=prompt)
         st.markdown(resp.text or "")
