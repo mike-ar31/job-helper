@@ -2,6 +2,7 @@ import html
 import io
 import json
 import re
+from datetime import datetime, timezone
 import requests
 from bs4 import BeautifulSoup
 import streamlit as st
@@ -45,6 +46,7 @@ for key, default in [
     ("profile_answers", {}),
     ("followup_questions", []),
     ("followup_answers", {}),
+    ("followup_archive", []),
     ("matched_keywords", []),
     ("packet_pdf", None),
     ("packet_filename", "Application_Packet.pdf"),
@@ -142,11 +144,55 @@ def fetch_text_from_url(url: str) -> str:
     return " ".join(soup.get_text(separator="\n").split())[:9000]
 
 
+def _archive_key(entry: dict) -> tuple[str, str, str]:
+    return (
+        (entry.get("skill") or "").strip().lower(),
+        (entry.get("question") or "").strip().lower(),
+        (entry.get("answer") or "").strip().lower(),
+    )
+
+
+def save_followup_answers_to_archive(context_role: str = "", context_company: str = "") -> int:
+    """Appends answered follow-up questions into persistent session archive; returns newly added count."""
+    questions_by_id = {
+        (q.get("id") or q.get("skill")): q
+        for q in (st.session_state.followup_questions or [])
+    }
+    existing_keys = {_archive_key(e) for e in st.session_state.followup_archive}
+    added = 0
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    for qid, ans in (st.session_state.followup_answers or {}).items():
+        clean_ans = (ans or "").strip()
+        if not clean_ans:
+            continue
+        q_meta = questions_by_id.get(qid) or {}
+        entry = {
+            "skill": (q_meta.get("skill") or str(qid)).strip(),
+            "question": (q_meta.get("question") or "").strip(),
+            "answer": clean_ans,
+            "role": (context_role or "").strip(),
+            "company": (context_company or "").strip(),
+            "saved_at": now_str,
+        }
+        key = _archive_key(entry)
+        if key not in existing_keys:
+            existing_keys.add(key)
+            st.session_state.followup_archive.append(entry)
+            added += 1
+    return added
+
+
 def get_candidate_context() -> str:
     qa_lines = [
         f"Q: {qtext}\nA: {(st.session_state.profile_answers.get(qid) or '').strip()}"
         for qid, qtext in DEEP_QUESTIONS
         if (st.session_state.profile_answers.get(qid) or "").strip()
+    ]
+    archive_lines = [
+        f"- [{e.get('skill', 'Topic')}] Q: {e.get('question', '')} | A: {e.get('answer', '')}"
+        for e in (st.session_state.followup_archive or [])
+        if (e.get("answer") or "").strip()
     ]
     return (
         f"=== BASE RESUME (SOURCE OF TRUTH) ===\n{st.session_state.resume_text or 'Not uploaded.'}\n\n"
@@ -154,33 +200,88 @@ def get_candidate_context() -> str:
         f"=== LINKEDIN PROFILE ===\n{st.session_state.linkedin_text or 'Not uploaded.'}\n\n"
         f"=== MASTER COMPUTER & TECHNICAL SKILLS BANK (USE ONLY IF RELEVANT TO THE JOB) ===\n"
         f"{st.session_state.skills_bank.strip() or 'Not provided.'}\n\n"
-        f"=== DEEP-DIVE Q&A BANK ===\n{chr(10).join(qa_lines) if qa_lines else 'None provided yet.'}"
+        f"=== DEEP-DIVE Q&A BANK ===\n{chr(10).join(qa_lines) if qa_lines else 'None provided yet.'}\n\n"
+        f"=== CUMULATIVE FOLLOW-UP ANSWER ARCHIVE (DO NOT RE-ASK THESE TOPICS) ===\n"
+        f"{chr(10).join(archive_lines) if archive_lines else 'None saved yet.'}"
     )
+
+
+def _merge_skills_csv(existing_csv: str, incoming_csv: str) -> str:
+    ordered = []
+    seen = set()
+    for src in (existing_csv or "", incoming_csv or ""):
+        for part in re.split(r"[,\n]+", src):
+            item = part.strip()
+            low = item.lower()
+            if item and low not in seen:
+                seen.add(low)
+                ordered.append(item)
+    return ", ".join(ordered)
 
 
 def export_profile_bank() -> str:
     payload = {
+        "version": 2,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
         "skills_bank": st.session_state.skills_bank,
         "profile_answers": st.session_state.profile_answers,
+        "followup_archive": st.session_state.followup_archive,
     }
     return json.dumps(payload, indent=2)
 
 
-def import_profile_bank(uploaded_file) -> bool:
+def import_profile_bank_additive(uploaded_file) -> tuple[bool, int]:
+    """Merges imported skills, fills empty core Q&As, and appends new follow-up answers without overwriting."""
     try:
         raw = uploaded_file.getvalue().decode("utf-8", errors="ignore")
         data = json.loads(raw)
-        if isinstance(data, dict):
-            if "skills_bank" in data and isinstance(data["skills_bank"], str):
-                st.session_state.skills_bank = data["skills_bank"]
-            if "profile_answers" in data and isinstance(data["profile_answers"], dict):
-                for qid, _ in DEEP_QUESTIONS:
-                    if qid in data["profile_answers"]:
-                        st.session_state.profile_answers[qid] = str(data["profile_answers"][qid])
-            return True
+        if not isinstance(data, dict):
+            return False, 0
+
+        # 1) Merge skills bank additively
+        if isinstance(data.get("skills_bank"), str):
+            st.session_state.skills_bank = _merge_skills_csv(
+                st.session_state.skills_bank, data["skills_bank"]
+            )
+
+        # 2) Fill empty core Q&A answers without clobbering user's current text
+        incoming_qa = data.get("profile_answers")
+        if isinstance(incoming_qa, dict):
+            for qid, _ in DEEP_QUESTIONS:
+                current = (st.session_state.profile_answers.get(qid) or "").strip()
+                incoming = str(incoming_qa.get(qid) or "").strip()
+                if incoming and not current:
+                    st.session_state.profile_answers[qid] = incoming
+
+        # 3) Append & deduplicate follow-up Q&A archive
+        existing_keys = {_archive_key(e) for e in st.session_state.followup_archive}
+        added_followup = 0
+        incoming_archive = data.get("followup_archive")
+        if isinstance(incoming_archive, list):
+            for entry in incoming_archive:
+                if not isinstance(entry, dict):
+                    continue
+                ans = (entry.get("answer") or "").strip()
+                if not ans:
+                    continue
+                normalized = {
+                    "skill": (entry.get("skill") or "Topic").strip(),
+                    "question": (entry.get("question") or "").strip(),
+                    "answer": ans,
+                    "role": (entry.get("role") or "").strip(),
+                    "company": (entry.get("company") or "").strip(),
+                    "saved_at": (entry.get("saved_at") or "").strip(),
+                }
+                k = _archive_key(normalized)
+                if k not in existing_keys:
+                    existing_keys.add(k)
+                    st.session_state.followup_archive.append(normalized)
+                    added_followup += 1
+
+        return True, added_followup
     except Exception as e:
         st.warning(f"Could not import profile bank: {e}")
-    return False
+        return False, 0
 
 
 def _parse_json_response(raw: str) -> dict:
@@ -193,17 +294,19 @@ def _parse_json_response(raw: str) -> dict:
 def generate_followup_questions(job_desc: str) -> dict:
     prompt = f"""
     You are an executive resume strategist and ATS specialist.
-    Analyze the job description against the candidate's resume, LinkedIn profile, master computer/technical skills bank, and Q&A bank.
+    Analyze the job description against the candidate's resume, LinkedIn profile, master skills bank,
+    deep-dive Q&A bank, and CUMULATIVE FOLLOW-UP ANSWER ARCHIVE.
+
     Identify:
     1. Core ATS keywords/themes already supported.
-    2. 4–6 fast, high-leverage follow-up questions to extract real, truthful proof or framing
-       for missing/under-emphasized requirements so the candidate can be positioned as a top fit.
+    2. Only 2–5 NEW high-leverage follow-up questions for gaps NOT already answered in the
+       Cumulative Follow-Up Answer Archive. If most requirements are already covered, return fewer questions.
 
     JOB DESCRIPTION:
     {job_desc[:6500]}
 
     CANDIDATE CONTEXT:
-    {get_candidate_context()[:16000]}
+    {get_candidate_context()[:18000]}
 
     Return ONLY valid JSON:
     {{
@@ -414,12 +517,12 @@ def generate_tailored_packet(
     JOB DESCRIPTION:
     {job_desc[:6500]}
 
-    FOLLOW-UP ANSWERS (additional truthful proof/framing):
+    CURRENT FOLLOW-UP ANSWERS (additional truthful proof/framing):
     {proof_lines}
     {refine_block}
 
     SOURCE MATERIAL (ONLY TRUE FACTS ALLOWED):
-    {get_candidate_context()[:17000]}
+    {get_candidate_context()[:18000]}
 
     RULES:
     1. Keep REAL employers, dates, degrees, and locations. Do NOT put the target company in experience.
@@ -533,7 +636,7 @@ with tab_tailor:
             elif not (st.session_state.resume_text or st.session_state.linkedin_text):
                 st.warning("Upload your resume or LinkedIn profile in the sidebar first.")
             else:
-                with st.spinner("Checking ATS alignment and drafting targeted questions..."):
+                with st.spinner("Checking ATS alignment and drafting new questions..."):
                     analysis = generate_followup_questions(job_desc)
                     st.session_state.matched_keywords = analysis.get("matched_keywords") or []
                     st.session_state.followup_questions = analysis.get("questions") or []
@@ -543,7 +646,7 @@ with tab_tailor:
         st.success("Strong ATS alignment already found: " + ", ".join(st.session_state.matched_keywords))
 
     if st.session_state.followup_questions:
-        st.subheader("2) Quick Follow-Up Questions (Optional Proof)")
+        st.subheader("2) Quick Follow-Up Questions (Saved to Memory)")
         for q in st.session_state.followup_questions:
             qid = q.get("id") or q.get("skill")
             label = f"**{q.get('skill', 'Alignment')}** — {q.get('question', '')}"
@@ -552,6 +655,11 @@ with tab_tailor:
                 value=st.session_state.followup_answers.get(qid, ""),
                 key=f"fq_{qid}",
             )
+        if st.button("Save Answers to Memory Bank"):
+            role_ctx = (st.session_state.packet_json or {}).get("target_role", "")
+            comp_ctx = (st.session_state.packet_json or {}).get("target_company", "")
+            added = save_followup_answers_to_archive(role_ctx, comp_ctx)
+            st.success(f"Added {added} new answer(s) to your archive (total: {len(st.session_state.followup_archive)}).")
 
     if st.button("3) Generate Customized PDF Packet", type="primary"):
         if not job_desc.strip():
@@ -562,6 +670,9 @@ with tab_tailor:
                     job_desc,
                     st.session_state.followup_answers,
                     resume_pages=resume_pages,
+                )
+                save_followup_answers_to_archive(
+                    data.get("target_role", ""), data.get("target_company", "")
                 )
                 st.session_state.packet_pdf = pdf_bytes
                 st.session_state.packet_filename = fname
@@ -602,6 +713,9 @@ with tab_tailor:
                         resume_pages=resume_pages,
                         extra_instruction=extra_note,
                     )
+                    save_followup_answers_to_archive(
+                        data.get("target_role", ""), data.get("target_company", "")
+                    )
                     st.session_state.packet_pdf = pdf_bytes
                     st.session_state.packet_filename = fname
                     st.session_state.packet_json = data
@@ -612,17 +726,22 @@ with tab_tailor:
             st.json(st.session_state.packet_json)
 
 with tab_profile:
-    st.subheader("Save / Restore Your Profile Bank")
+    st.subheader("Save / Restore Your Profile & Follow-Up Memory Bank")
+    st.caption(
+        f"Saved follow-up answers in memory: **{len(st.session_state.followup_archive)}**. "
+        "Importing a file merges skills and appends new follow-up Q&As without overwriting existing entries."
+    )
     c_imp, c_exp = st.columns([2, 1])
     with c_imp:
-        imported = st.file_uploader("Import Saved Q&A + Skills (.txt / .json)", type=["txt", "json"])
-        if imported and st.button("Restore Imported Answers"):
-            if import_profile_bank(imported):
-                st.success("Profile bank restored!")
+        imported = st.file_uploader("Merge Saved Memory Bank (.txt / .json)", type=["txt", "json"])
+        if imported and st.button("Merge Imported Memory"):
+            ok, added = import_profile_bank_additive(imported)
+            if ok:
+                st.success(f"Merged! Added {added} new follow-up answer(s).")
                 st.rerun()
     with c_exp:
         st.download_button(
-            "⬇️ Export Q&A + Skills (.txt)",
+            "⬇️ Export All Skills + Q&A + Follow-Ups (.txt)",
             export_profile_bank(),
             file_name="profile_bank.txt",
             mime="text/plain",
@@ -652,13 +771,23 @@ with tab_profile:
             height=75,
         )
 
+    with st.expander(f"Saved Follow-Up Q&A Archive ({len(st.session_state.followup_archive)} entries)", expanded=False):
+        if not st.session_state.followup_archive:
+            st.caption("No follow-up answers saved yet.")
+        for idx, item in enumerate(reversed(st.session_state.followup_archive)):
+            role_tag = f" — {item.get('company')} {item.get('role')}".strip(" —")
+            st.markdown(f"**{idx + 1}. [{item.get('skill', 'Topic')}]**{f' ({role_tag})' if role_tag else ''}")
+            if item.get("question"):
+                st.caption(item["question"])
+            st.write(item.get("answer", ""))
+
 with tab_qa:
     app_q = st.text_area("Employer Application Question", height=110)
     if st.button("Draft Grounded Answer", type="primary") and app_q.strip():
         prompt = (
             "Answer this application question using ONLY truthful facts from the context below. "
             "If insufficient info exists, start with '### Not Enough Info Yet' and list what is missing.\n\n"
-            f"QUESTION: {app_q}\n\nCONTEXT:\n{get_candidate_context()[:16000]}"
+            f"QUESTION: {app_q}\n\nCONTEXT:\n{get_candidate_context()[:18000]}"
         )
         resp = client.models.generate_content(model=MODEL, contents=prompt)
         st.markdown(resp.text or "")
