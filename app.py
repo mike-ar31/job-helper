@@ -39,31 +39,9 @@ DEEP_QUESTIONS = [
     ("q12", "What are 2–3 concrete outcomes you want to be able to brag about 12 months into your next role?"),
 ]
 
-BANKING_TIER_KEYWORDS = {
-    "tier1_banks": [
-        "rbc", "royal bank", "td", "toronto-dominion", "bmo", "bank of montreal",
-        "scotiabank", "bank of nova scotia", "cibc", "national bank", "desjardins",
-        "tangerine", "simplii", "eq bank", "laurentian", "hsbc", "jpmorgan", "jp morgan",
-        "goldman sachs", "morgan stanley", "citibank", "citi", "bank of america",
-        "capital one", "bank of canada",
-    ],
-    "tier2_adjacent": [
-        "wealth", "asset management", "brokerage", "questrade", "wealthsimple",
-        "fidelity", "manulife", "sun life", "intact", "aviva", "insurance",
-        "oliver wyman", "bcg", "bain", "mckinsey", "deloitte", "pwc", "ey", "kpmg",
-        "capco", "accenture", "financial services", "capital markets",
-    ],
-    "tier3_sphere": [
-        "payments", "fintech", "interac", "mastercard", "visa", "stripe", "adyen",
-        "nuvei", "moneris", "lending", "credit", "treasury", "risk",
-    ],
-}
-
 for key, default in [
     ("jobs", []),
-    ("industry_links", []),
     ("last_query", ""),
-    ("last_industry", ""),
     ("applied_ids", set()),
     ("gap_analysis", {}),
     ("gap_answers", {}),
@@ -75,17 +53,14 @@ for key, default in [
     ("custom_gap", None),
     ("custom_gap_answers", {}),
     ("custom_pdf", None),
-    ("custom_preview", ""),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
 
 
 def _iter_docx_blocks(doc: Document):
-    """Yields text from body paragraphs, tables (including nested), and headers/footers."""
     def walk_xml_text(elm):
-        texts = [t.text for t in elm.iter(qn("w:t")) if t.text]
-        return "".join(texts).strip()
+        return "".join(t.text for t in elm.iter(qn("w:t")) if t.text).strip()
 
     for section in doc.sections:
         for hdr in (section.header, section.first_page_header):
@@ -94,13 +69,11 @@ def _iter_docx_blocks(doc: Document):
                 if txt:
                     yield ("hdr", txt)
 
-    body = doc.element.body
-    for child in body.iterchildren():
+    for child in doc.element.body.iterchildren():
         tag = child.tag.rsplit("}", 1)[-1]
         if tag == "p":
             has_break = bool(child.xpath(".//w:br[@w:type='page']")) or bool(child.xpath(".//w:pPr/w:pageBreakBefore"))
-            txt = walk_xml_text(child)
-            yield ("break" if has_break else "p", txt)
+            yield ("break" if has_break else "p", walk_xml_text(child))
         elif tag == "tbl":
             rows_out = []
             for tr in child.xpath(".//w:tr"):
@@ -120,8 +93,7 @@ def extract_file_text(uploaded_file) -> str:
         data = uploaded_file.getvalue()
         if name.endswith(".docx"):
             doc = Document(io.BytesIO(data))
-            parts = [txt for kind, txt in _iter_docx_blocks(doc) if kind != "break" and txt]
-            return "\n".join(parts).strip()
+            return "\n".join(txt for kind, txt in _iter_docx_blocks(doc) if kind != "break" and txt).strip()
         if name.endswith(".pdf"):
             reader = PdfReader(io.BytesIO(data))
             return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
@@ -137,7 +109,6 @@ def extract_combined_docx(uploaded_file) -> tuple[str, str]:
     doc = Document(io.BytesIO(uploaded_file.getvalue()))
     resume_parts, cover_parts = [], []
     in_cover = False
-
     for kind, txt in _iter_docx_blocks(doc):
         if kind == "hdr":
             continue
@@ -152,10 +123,7 @@ def extract_combined_docx(uploaded_file) -> tuple[str, str]:
             in_cover = True
         if txt:
             (cover_parts if in_cover else resume_parts).append(txt)
-
-    resume_txt = "\n".join(resume_parts).strip()
-    cover_txt = "\n".join(cover_parts).strip()
-    return resume_txt, cover_txt
+    return "\n".join(resume_parts).strip(), "\n".join(cover_parts).strip()
 
 
 def sanitize_filename_part(text: str) -> str:
@@ -169,65 +137,162 @@ def get_candidate_context() -> str:
         for qid, qtext in DEEP_QUESTIONS
         if (st.session_state.profile_answers.get(qid) or "").strip()
     ]
-    qa_block = "\n\n".join(qa_lines) if qa_lines else "None provided yet."
     return (
-        f"=== BASE RESUME (SOURCE OF TRUTH FOR PAST EMPLOYERS & DATES) ===\n{st.session_state.resume_text or 'Not uploaded.'}\n\n"
+        f"=== BASE RESUME (ONLY TRUE PAST EMPLOYERS & DATES) ===\n{st.session_state.resume_text or 'Not uploaded.'}\n\n"
         f"=== BASE COVER LETTER ===\n{st.session_state.cover_text or 'Not uploaded.'}\n\n"
         f"=== LINKEDIN PROFILE ===\n{st.session_state.linkedin_text or 'Not uploaded.'}\n\n"
-        f"=== DEEP-DIVE Q&A BANK ===\n{qa_block}"
+        f"=== DEEP-DIVE Q&A BANK ===\n{chr(10).join(qa_lines) if qa_lines else 'None provided yet.'}"
     )
 
 
-def _banking_tier_score(job: dict) -> int:
-    blob = f"{job.get('company', '')} {job.get('title', '')} {job.get('description', '')}".lower()
-    if any(k in blob for k in BANKING_TIER_KEYWORDS["tier1_banks"]):
-        return 3
-    if any(k in blob for k in BANKING_TIER_KEYWORDS["tier2_adjacent"]):
-        return 2
-    if any(k in blob for k in BANKING_TIER_KEYWORDS["tier3_sphere"]):
-        return 1
-    return 0
-
-
-def filter_and_rank_jobs(jobs: list[dict], seniority: str, role_focus: str, industry: str) -> list[dict]:
-    if not jobs:
+def fetch_jsearch_jobs(query: str, location: str, date_filter: str) -> list[dict]:
+    """Optional unified aggregator (Google for Jobs: LinkedIn + Indeed + Glassdoor + Company Sites)."""
+    rapid_key = st.secrets.get("RAPIDAPI_KEY", "")
+    if not rapid_key:
         return []
-    sen = (seniority or "").strip().lower()
-    focus_terms = [t.strip().lower() for t in re.split(r"[,/&]+", role_focus or "") if t.strip()]
-    is_banking = "bank" in (industry or "").lower()
+    date_map = {"Last 24 hours": "today", "Last week": "week", "Last month": "month", "Anytime": "all"}
+    try:
+        resp = requests.get(
+            "https://jsearch.p.rapidapi.com/search",
+            headers={"X-RapidAPI-Key": rapid_key, "X-RapidAPI-Host": "jsearch.p.rapidapi.com"},
+            params={
+                "query": f"{query} in {location}",
+                "page": "1",
+                "num_pages": "2",
+                "date_posted": date_map.get(date_filter, "week"),
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        rows = resp.json().get("data", [])
+        out = []
+        for r in rows:
+            out.append({
+                "id": f"js_{r.get('job_id', '')}",
+                "title": r.get("job_title", ""),
+                "company": r.get("employer_name", ""),
+                "location": f"{r.get('job_city') or ''}, {r.get('job_state') or ''}, {r.get('job_country') or ''}".strip(", "),
+                "is_remote": bool(r.get("job_is_remote")),
+                "posted": (r.get("job_posted_at_datetime_utc") or "")[:10] or "Recent",
+                "source": r.get("job_publisher") or "Google Jobs",
+                "url": r.get("job_apply_link") or "",
+                "description": (r.get("job_description") or "")[:2000],
+            })
+        return out
+    except Exception:
+        return []
 
-    def matches_criteria(j: dict, strict_seniority: bool, strict_focus: bool) -> bool:
-        title_l = (j.get("title") or "").lower()
-        blob_l = f"{title_l} {(j.get('description') or '').lower()}"
-        if strict_seniority and sen and sen != "any":
-            if sen not in title_l:
-                return False
-        if strict_focus and focus_terms:
-            if not any(term in blob_l for term in focus_terms):
-                return False
-        return True
 
-    # Tiered expansion: strict -> drop seniority -> drop focus -> all scraped
-    tiers = [
-        [j for j in jobs if matches_criteria(j, True, True)],
-        [j for j in jobs if matches_criteria(j, False, True)],
-        [j for j in jobs if matches_criteria(j, True, False)],
-        list(jobs),
+def run_multi_query_scout(seniorities_raw: str, role_focus: str, industry: str, location: str, hours_old, remote_mode: str, date_filter: str) -> list[dict]:
+    """Fans out multiple focused searches so we get a wide pool without losing recall."""
+    seniorities = [s.strip() for s in seniorities_raw.split(",") if s.strip()] or ["Manager"]
+    focus = (role_focus or "Strategy & Operations").strip()
+    ind = (industry or "").strip()
+
+    # Build targeted short queries that actually return results on Indeed
+    queries = []
+    for s in seniorities[:3]:
+        queries.append(f"{s} {focus}")
+    if "bank" in ind.lower():
+        queries.extend([
+            f"{seniorities[0]} Strategy Bank",
+            f"{seniorities[0]} Business Transformation",
+            f"{seniorities[0]} Strategy Financial Services",
+        ])
+    elif ind:
+        queries.append(f"{seniorities[0]} {focus} {ind}")
+
+    seen_urls = set()
+    pool = []
+
+    # 1) Optional Google for Jobs (JSearch) unified pull if RAPIDAPI_KEY is configured
+    for q in queries[:2]:
+        for j in fetch_jsearch_jobs(f"{q} {ind}".strip(), location, date_filter):
+            if j["url"] and j["url"] not in seen_urls:
+                seen_urls.add(j["url"])
+                pool.append(j)
+
+    # 2) Multi-query Indeed fan-out (reliable on cloud IPs)
+    for q in list(dict.fromkeys(queries)):
+        kw = {
+            "site_name": ["indeed"],
+            "search_term": q,
+            "location": location,
+            "results_wanted": 15,
+            "country_indeed": "Canada",
+        }
+        if remote_mode == "Remote only":
+            kw["is_remote"] = True
+        if hours_old is not None:
+            kw["hours_old"] = hours_old
+        try:
+            df = scrape_jobs(**kw)
+        except Exception:
+            df = None
+        if df is None or df.empty:
+            continue
+        for idx, row in df.iterrows():
+            url = str(row.get("job_url", ""))
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            is_rem = bool(row.get("is_remote")) if str(row.get("is_remote", "")).lower() not in ("nan", "none", "") else False
+            if remote_mode == "On-site / Hybrid only" and is_rem:
+                continue
+            raw_date = str(row.get("date_posted", "")).strip()
+            posted = raw_date[:10] if raw_date and raw_date.lower() not in ("nan", "none", "nat") else "Recent"
+            pool.append({
+                "id": f"ind_{len(pool)}_{idx}",
+                "title": str(row.get("title", "")),
+                "company": str(row.get("company", "")),
+                "location": str(row.get("location", location)),
+                "is_remote": is_rem,
+                "posted": posted,
+                "source": "Indeed",
+                "url": url,
+                "description": str(row.get("description", ""))[:1800],
+            })
+    return pool
+
+
+def ai_filter_and_rank(pool: list[dict], seniorities_raw: str, role_focus: str, industry: str, max_results: int) -> list[dict]:
+    if not pool:
+        return []
+    compact = [
+        {"id": j["id"], "title": j["title"], "company": j["company"], "desc": j["description"][:450]}
+        for j in pool[:80]
     ]
-    chosen = next((t for t in tiers if t), list(jobs))
+    prompt = f"""
+    You are a strict Canadian recruiter filtering jobs.
+    - Desired Seniority / Titles: {seniorities_raw}
+    - Desired Role / Function: {role_focus}
+    - Target Industry: {industry or 'ANY'}
 
-    if is_banking:
-        tiered_banking = [
-            [j for j in chosen if _banking_tier_score(j) == 3],
-            [j for j in chosen if _banking_tier_score(j) >= 2],
-            [j for j in chosen if _banking_tier_score(j) >= 1],
-        ]
-        bank_pool = next((t for t in tiered_banking if t), None)
-        if bank_pool:
-            chosen = bank_pool
+    STRICT RULES:
+    1. Keep ONLY roles that genuinely fit "{role_focus}" (e.g., strategy, operations, transformation, business planning, GTM, program/project management, commercial strategy).
+    2. HARD REJECT unrelated functions like Tax, Audit, Accounting, Labour Relations, Supply Chain Warehouse, Letter Carrier, Retail Store, or Software Engineering.
+    3. If Target Industry is "Banking", strongly prioritize banks (RBC, TD, BMO, Scotiabank, CIBC, National Bank, Tangerine, Capital One, JPMorgan, Citibank), then brokerages/insurance/consulting/payments.
+    4. Return up to {max_results} best matches as ONLY a valid JSON array:
+       [{{"id": "...", "match_reason": "1 short sentence explaining fit"}}]
 
-    chosen.sort(key=lambda j: (-_banking_tier_score(j), j.get("posted", "")), reverse=False)
-    return chosen
+    Jobs:
+    {json.dumps(compact)}
+    """
+    try:
+        resp = client.models.generate_content(model=MODEL, contents=prompt)
+        cleaned = (resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
+        ranked = json.loads(cleaned)
+        by_id = {j["id"]: j for j in pool}
+        out = []
+        for item in ranked:
+            base = by_id.get(str(item.get("id")))
+            if base:
+                base = dict(base)
+                base["match_reason"] = item.get("match_reason", "")
+                out.append(base)
+        return out[:max_results] if out else pool[:max_results]
+    except Exception:
+        return pool[:max_results]
 
 
 def run_skill_gap_check(job_title: str, company: str, job_desc: str) -> dict:
@@ -308,37 +373,32 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
     )
 
     if resume_pages == 1:
-        body_fs, line_h, entry_mb, sec_mt = "8.7pt", "1.18", "3.2pt", "6pt"
+        res_fs, res_lh, entry_mb, sec_mt, sec_mb = "9.3pt", "1.28", "6pt", "13pt", "4pt"
     else:
-        body_fs, line_h, entry_mb, sec_mt = "9.8pt", "1.30", "6.5pt", "10pt"
+        res_fs, res_lh, entry_mb, sec_mt, sec_mb = "10.0pt", "1.36", "9pt", "16pt", "5pt"
 
     html_doc = f"""<!DOCTYPE html>
     <html>
     <head>
       <meta charset="utf-8">
       <style>
-        @page {{ size: letter; margin: 0.40in 0.50in; }}
-        body {{
-          font-family: "Times New Roman", Times, Georgia, serif;
-          color: #111;
-          font-size: {body_fs};
-          line-height: {line_h};
-          margin: 0;
-        }}
-        .doc-header {{ margin-bottom: 7pt; }}
+        @page {{ size: letter; margin: 0.48in 0.54in; }}
+        * {{ font-family: "Liberation Serif", "Times New Roman", Times, Georgia, serif; }}
+        body {{ color: #111; margin: 0; }}
+        .doc-header {{ margin-bottom: 12pt; }}
         .hdr-top {{
-          display: flex;
-          justify-content: space-between;
-          align-items: flex-end;
-          border-bottom: 1.4pt solid #111;
-          padding-bottom: 2pt;
+          display: flex; justify-content: space-between; align-items: flex-end;
+          border-bottom: 1.5pt solid #111; padding-bottom: 3pt;
         }}
-        .hdr-name {{ font-size: 17.5pt; font-weight: bold; }}
-        .hdr-right {{ text-align: right; font-size: 8.6pt; line-height: 1.15; white-space: nowrap; }}
-        .hdr-sub {{ display: flex; justify-content: space-between; font-size: 8.6pt; padding-top: 2pt; }}
+        .hdr-name {{ font-size: 18pt; font-weight: bold; }}
+        .hdr-right {{ text-align: right; font-size: 9pt; line-height: 1.2; white-space: nowrap; }}
+        .hdr-sub {{ display: flex; justify-content: space-between; font-size: 9pt; padding-top: 2.5pt; }}
+        .resume-page {{ font-size: {res_fs}; line-height: {res_lh}; }}
+        .section-block {{ margin-top: {sec_mt}; }}
+        .section-block:first-of-type {{ margin-top: 6pt; }}
         h2 {{
-          font-size: 9.4pt; font-weight: bold; text-transform: uppercase;
-          text-decoration: underline; margin: {sec_mt} 0 3pt 0; letter-spacing: 0.3pt;
+          font-size: 10pt; font-weight: bold; text-transform: uppercase;
+          text-decoration: underline; margin: 0 0 {sec_mb} 0; letter-spacing: 0.35pt;
           break-after: avoid;
         }}
         .entry {{ margin-bottom: {entry_mb}; break-inside: avoid; }}
@@ -346,21 +406,25 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
         .bold {{ font-weight: bold; }}
         .italic {{ font-style: italic; }}
         .right {{ white-space: nowrap; text-align: right; }}
-        ul {{ margin: 1.5pt 0 0 0; padding-left: 15pt; }}
-        li {{ margin-bottom: 1.2pt; orphans: 2; widows: 2; }}
-        .other-row {{ font-size: 8.7pt; margin-bottom: 1.5pt; }}
+        ul {{ margin: 2pt 0 0 0; padding-left: 16pt; }}
+        li {{ margin-bottom: 2.5pt; orphans: 2; widows: 2; }}
+        .other-row {{ font-size: {res_fs}; margin-bottom: 2.8pt; }}
         .other-k {{ font-style: italic; font-weight: bold; }}
-        .cover-page {{ page-break-before: always; font-size: 10.2pt; line-height: 1.42; }}
-        .cover-page p {{ margin: 0 0 9pt 0; orphans: 2; widows: 2; }}
+        .cover-page {{
+          page-break-before: always;
+          font-size: 10.6pt;
+          line-height: 1.52;
+        }}
+        .cover-page p {{ margin: 0 0 12pt 0; orphans: 2; widows: 2; }}
       </style>
     </head>
     <body>
       <section class="resume-page">
         {hdr}
-        <h2>EXPERIENCE</h2>{exp_html}
-        <h2>EDUCATION</h2>{edu_html}
-        <h2>LEADERSHIP EXPERIENCE</h2>{lead_html}
-        <h2>OTHER INFORMATION</h2>{other_rows}
+        <div class="section-block"><h2>EXPERIENCE</h2>{exp_html}</div>
+        <div class="section-block"><h2>EDUCATION</h2>{edu_html}</div>
+        <div class="section-block"><h2>LEADERSHIP EXPERIENCE</h2>{lead_html}</div>
+        <div class="section-block"><h2>OTHER INFORMATION</h2>{other_rows}</div>
       </section>
       <section class="cover-page">
         {hdr}
@@ -371,31 +435,22 @@ def build_packet_pdf(data: dict, resume_pages: int = 1) -> bytes:
     return HTML(string=html_doc).write_pdf()
 
 
-def generate_application_packet(
-    job_title: str,
-    company: str,
-    job_desc: str,
-    extra_skill_proof: dict,
-    resume_pages: int = 1,
-) -> tuple[bytes, str]:
-    proof_lines = "\n".join(
-        f"- {k}: {v}" for k, v in extra_skill_proof.items() if v and v.strip()
-    ) or "None added."
-
+def generate_application_packet(job_title: str, company: str, job_desc: str, extra_skill_proof: dict, resume_pages: int = 1) -> tuple[bytes, str]:
+    proof_lines = "\n".join(f"- {k}: {v}" for k, v in extra_skill_proof.items() if v and v.strip()) or "None added."
     prompt = f"""
     You are an executive Canadian career writer and ATS strategist.
-    TARGET APPLICATION ONLY (do NOT treat {company} as a past employer):
-    - Applying to Role: {job_title} at {company}
+    TARGET APPLICATION (do NOT treat {company} as a past employer):
+    - Role: {job_title} at {company}
     - Job Description: {job_desc[:5000]}
     - Confirmed Gap Proof: {proof_lines}
 
     CANDIDATE SOURCES (ONLY TRUE FACTS ALLOWED):
     {get_candidate_context()[:15000]}
 
-    STRICT RULES:
-    1. Keep the candidate's REAL past employers, roles, locations, dates, education, and leadership history from BASE RESUME / LINKEDIN / Q&A. NEVER put {company} in experience unless already in BASE RESUME.
-    2. Rewrite and reorder bullets with ATS keywords for {job_title} without fabricating metrics or credentials.
-    3. Balance bullet/paragraph lengths so lines don't end with 1 orphan word.
+    RULES:
+    1. Retain the candidate's REAL past employers, roles, locations, dates, education, and leadership history.
+    2. Rewrite bullets with ATS keywords for {job_title}; never fabricate credentials or metrics.
+    3. Write balanced bullets and paragraphs so lines fill nicely down the page without 1-word orphan trailing lines.
     4. Do NOT include "Tailored Resume", "Tailored Cover Letter", or "Tailored for:" labels.
 
     Return ONLY valid JSON:
@@ -411,12 +466,10 @@ def generate_application_packet(
     resp = client.models.generate_content(model=MODEL, contents=prompt)
     cleaned = (resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()
     data = json.loads(cleaned)
-
     pdf_bytes = build_packet_pdf(data, resume_pages=resume_pages)
     candidate_name = (data.get("header") or {}).get("name") or "Michael Armes"
     clean_name = re.sub(r",\s*MBA$", "", candidate_name).strip() or "Michael Armes"
-    filename = f"{sanitize_filename_part(clean_name)}_{sanitize_filename_part(job_title)}.pdf"
-    return pdf_bytes, filename
+    return pdf_bytes, f"{sanitize_filename_part(clean_name)}_{sanitize_filename_part(job_title)}.pdf"
 
 
 def fetch_text_from_url(url: str) -> str:
@@ -432,15 +485,15 @@ def fetch_text_from_url(url: str) -> str:
 # --- Sidebar ---
 with st.sidebar:
     st.header("1. Search Filters (Canada)")
-    seniority = st.selectbox(
-        "Title / Seniority Level",
-        ["Manager", "Senior Manager", "Director", "Analyst", "Consultant", "VP", "Any"],
-        index=0,
+    seniorities_raw = st.text_input(
+        "Title / Seniority (comma-separated)",
+        value="Manager, Senior Manager",
+        placeholder="e.g., Manager, Senior Manager, Director, Analyst",
     )
     role_focus = st.text_input(
         "Role / Function",
         value="Strategy & Operations",
-        placeholder="e.g., Strategy & Operations, Operations",
+        placeholder="e.g., Strategy & Operations, Transformation",
     )
     industry = st.text_input(
         "Industry (optional)",
@@ -448,23 +501,19 @@ with st.sidebar:
         placeholder="e.g., Banking, Tech, Healthcare",
     )
 
-    location_options = [
-        "Canada", "Toronto, ON", "Markham, ON", "Vancouver, BC",
-        "Montreal, QC", "Calgary, AB", "Ottawa, ON", "Custom...",
-    ]
+    location_options = ["Canada", "Toronto, ON", "Markham, ON", "Vancouver, BC", "Montreal, QC", "Calgary, AB", "Ottawa, ON", "Custom..."]
     loc_choice = st.selectbox("Location", location_options, index=1)
-    location_input = st.text_input("Custom Location", value="Markham, ON") if loc_choice == "Custom..." else loc_choice
+    location_input = st.text_input("Custom Location", value="Toronto, ON") if loc_choice == "Custom..." else loc_choice
 
     remote_mode = st.selectbox("Workplace Type", ["Any", "Remote only", "On-site / Hybrid only"], index=0)
     salary_range = st.text_input("Target Salary (soft)", placeholder="e.g., 130000-150000")
 
     c1, c2 = st.columns(2)
     with c1:
-        max_results = st.selectbox("Jobs", [5, 10, 15, 20, 25, 50], index=1)
+        max_results = st.selectbox("Jobs", [5, 10, 15, 20, 25, 40], index=2)
     with c2:
         date_filter = st.selectbox("Posted", ["Anytime", "Last 24 hours", "Last week", "Last month"], index=2)
 
-    extra_notes = st.text_area("Extra Preferences", height=60)
     HOURS_MAP = {"Last 24 hours": 24, "Last week": 168, "Last month": 720, "Anytime": None}
     hours_old = HOURS_MAP[date_filter]
     find_btn = st.button("Find My Jobs", type="primary", use_container_width=True)
@@ -478,9 +527,9 @@ with st.sidebar:
             r_txt = c_txt
         st.session_state.resume_text = r_txt
         st.session_state.cover_text = c_txt
-    with st.expander("Verify / Paste Extracted Resume & Cover Letter", expanded=False):
-        st.session_state.resume_text = st.text_area("Extracted Resume Text", value=st.session_state.resume_text, height=130)
-        st.session_state.cover_text = st.text_area("Extracted Cover Letter Text", value=st.session_state.cover_text, height=90)
+    with st.expander("Verify / Edit Extracted Text", expanded=False):
+        st.session_state.resume_text = st.text_area("Resume Text", value=st.session_state.resume_text, height=130)
+        st.session_state.cover_text = st.text_area("Cover Letter Text", value=st.session_state.cover_text, height=90)
     resume_pages = st.radio(
         "Resume Length in PDF",
         [1, 2],
@@ -499,63 +548,21 @@ tab_scout, tab_profile, tab_custom, tab_qa = st.tabs([
 
 with tab_scout:
     if find_btn:
-        clean_focus = (role_focus or "").strip()
-        clean_industry = (industry or "").strip()
-        clean_sen = "" if seniority == "Any" else seniority.strip()
-        query_parts = [p for p in [clean_sen, clean_focus, clean_industry] if p]
-        search_q = " ".join(query_parts) or "Manager Strategy Operations"
-
-        base_kwargs = {
-            "search_term": search_q,
-            "location": location_input,
-            "results_wanted": min(max_results * 2, 50),
-            "country_indeed": "Canada",
-            "linkedin_fetch_description": False,
-        }
-        if remote_mode == "Remote only":
-            base_kwargs["is_remote"] = True
-        if hours_old is not None:
-            base_kwargs["hours_old"] = hours_old
-
-        with st.spinner("Scouting live jobs..."):
-            df = None
-            try:
-                df = scrape_jobs(site_name=["indeed"], **base_kwargs)
-            except Exception as e:
-                st.warning(f"Board hiccup: {e}")
-
-            jobs = []
-            if df is not None and not df.empty:
-                for idx, row in df.iterrows():
-                    is_rem = bool(row.get("is_remote")) if str(row.get("is_remote", "")).lower() not in ("nan", "none", "") else False
-                    if remote_mode == "On-site / Hybrid only" and is_rem:
-                        continue
-                    raw_date = str(row.get("date_posted", "")).strip()
-                    posted = raw_date[:10] if raw_date and raw_date.lower() not in ("nan", "none", "nat") else "Date not listed"
-                    jobs.append({
-                        "id": str(idx),
-                        "title": str(row.get("title", "")),
-                        "company": str(row.get("company", "")),
-                        "location": str(row.get("location", location_input)),
-                        "is_remote": is_rem,
-                        "posted": posted,
-                        "source": str(row.get("site", "")).replace("_", " ").title(),
-                        "url": str(row.get("job_url", "")),
-                        "description": str(row.get("description", ""))[:1500],
-                    })
-
-            ranked = filter_and_rank_jobs(jobs, seniority, clean_focus, clean_industry)
-            st.session_state.jobs = ranked[:max_results]
-            st.session_state.last_query = search_q
-            st.session_state.last_industry = clean_industry
+        with st.spinner("Running multi-query search & AI relevance filter..."):
+            pool = run_multi_query_scout(
+                seniorities_raw, role_focus, industry, location_input, hours_old, remote_mode, date_filter
+            )
+            st.session_state.jobs = ai_filter_and_rank(pool, seniorities_raw, role_focus, industry, max_results)
+            st.session_state.last_query = f"{seniorities_raw} {role_focus} {industry}".strip()
             st.rerun()
 
-    q_enc = urllib.parse.quote(st.session_state.last_query or f"{seniority} {role_focus}".strip())
+    q_enc = urllib.parse.quote(st.session_state.last_query or f"{role_focus} {industry}".strip())
     loc_enc = urllib.parse.quote(location_input)
-    st.caption(
-        f"LinkedIn blocks unauthenticated cloud scrapers (429). "
-        f"[Open LinkedIn Jobs directly for {location_input}](https://www.linkedin.com/jobs/search/?keywords={q_enc}&location={loc_enc})"
-    )
+    if not st.secrets.get("RAPIDAPI_KEY", ""):
+        st.caption(
+            f"Searching Indeed across multiple queries. Add a free `RAPIDAPI_KEY` (JSearch) in Secrets to pull LinkedIn + Google Jobs too, "
+            f"or [open LinkedIn Jobs directly](https://www.linkedin.com/jobs/search/?keywords={q_enc}&location={loc_enc})."
+        )
 
     for job in st.session_state.jobs:
         jid = job["id"]
@@ -564,6 +571,8 @@ with tab_scout:
             with c1:
                 st.markdown(f"### {job['title']}")
                 st.caption(f"**{job['company']}** • 📍 {job['location']} • 📅 {job['posted']} • 🌐 {job['source']}")
+                if job.get("match_reason"):
+                    st.write(job["match_reason"])
             with c2:
                 st.link_button("Open Posting", job["url"], use_container_width=True)
                 if st.button("1) Check Skill Gaps", key=f"gap_{jid}", use_container_width=True):
