@@ -260,7 +260,6 @@ def _trim_resume_for_one_page(data: dict) -> dict:
         ld["bullets"] = [b.strip() for b in (ld.get("bullets") or []) if str(b).strip()][:2]
     trimmed["leadership"] = lead[:2]
 
-    # Ensure each OTHER INFORMATION row stays crisp and fits on 1 line
     other = trimmed.get("other_info") or {}
     keep_keys = ["Languages", "Skills", "Computer", "Certifications", "Interests"]
     trimmed["other_info"] = {k: str(other[k]).strip() for k in keep_keys if str(other.get(k, "")).strip()}
@@ -461,7 +460,7 @@ def generate_tailored_packet(
     return pdf_bytes, fname, data
 
 
-# --- Sidebar: Base Documents & PDF Length ---
+# --- Sidebar: Base Documents, LinkedIn PDF & PDF Length ---
 with st.sidebar:
     st.header("Base Documents")
     doc_mode = st.radio("Upload Format", ["Combined .docx", "Separate Files"], index=0)
@@ -482,9 +481,15 @@ with st.sidebar:
         if cov_file:
             st.session_state.cover_text = extract_file_text(cov_file)
 
+    li_file = st.file_uploader("LinkedIn Profile (PDF, DOCX, or TXT)", type=["pdf", "docx", "txt"])
+    if li_file:
+        st.session_state.linkedin_text = extract_file_text(li_file)
+        st.caption(f"Loaded {len(st.session_state.linkedin_text)} chars from LinkedIn.")
+
     with st.expander("Verify / Edit Extracted Text", expanded=False):
-        st.session_state.resume_text = st.text_area("Resume Text", value=st.session_state.resume_text, height=140)
-        st.session_state.cover_text = st.text_area("Cover Letter Text", value=st.session_state.cover_text, height=90)
+        st.session_state.resume_text = st.text_area("Resume Text", value=st.session_state.resume_text, height=130)
+        st.session_state.cover_text = st.text_area("Cover Letter Text", value=st.session_state.cover_text, height=85)
+        st.session_state.linkedin_text = st.text_area("LinkedIn Text", value=st.session_state.linkedin_text, height=85)
 
     resume_pages = st.radio(
         "Resume Length in PDF",
@@ -499,7 +504,7 @@ st.caption("Paste any job link or description, answer quick follow-up questions,
 
 tab_tailor, tab_profile, tab_qa = st.tabs([
     "✍️ Tailor & Export PDF",
-    "🧠 Skills, LinkedIn & Q&A Bank",
+    "🧠 Skills & Q&A Bank",
     "💬 Portal Question Drafter",
 ])
 
@@ -526,7 +531,7 @@ with tab_tailor:
             if not job_desc.strip():
                 st.warning("Paste a job description or fetch one from a URL first.")
             elif not (st.session_state.resume_text or st.session_state.linkedin_text):
-                st.warning("Upload your resume or LinkedIn profile in the sidebar/profile tab first.")
+                st.warning("Upload your resume or LinkedIn profile in the sidebar first.")
             else:
                 with st.spinner("Checking ATS alignment and drafting targeted questions..."):
                     analysis = generate_followup_questions(job_desc)
@@ -638,11 +643,6 @@ with tab_profile:
     )
 
     st.divider()
-    li_file = st.file_uploader("Upload LinkedIn Profile (PDF, DOCX, or TXT)", type=["pdf", "docx", "txt"])
-    if li_file:
-        st.session_state.linkedin_text = extract_file_text(li_file)
-        st.caption(f"Loaded {len(st.session_state.linkedin_text)} characters from LinkedIn.")
-
     st.subheader("Deep-Dive Q&A Bank")
     for qid, qtext in DEEP_QUESTIONS:
         st.session_state.profile_answers[qid] = st.text_area(
